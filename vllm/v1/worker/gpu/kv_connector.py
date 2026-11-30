@@ -110,6 +110,8 @@ class ActiveKVConnector(KVConnector):
             scheduler_output=scheduler_output,
             request_state_indices=input_batch.idx_mapping,
             request_ids=input_batch.req_ids,
+            request_query_start_loc=input_batch.query_start_loc_np,
+            request_is_prefilling=input_batch.is_prefilling_np,
             num_tokens=input_batch.num_tokens,
         )
         if attn_metadata is not None:

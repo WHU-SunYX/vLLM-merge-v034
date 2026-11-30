@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -75,8 +76,14 @@ def test_load_start_phase(
 
     request_indices = torch.tensor([3, 1])
     request_ids = ["first", "second"]
+    query_starts = np.array([0, 1, 5], dtype=np.int32)
+    is_prefilling = np.array([False, True])
     input_batch = SimpleNamespace(
-        idx_mapping=request_indices, req_ids=request_ids, num_tokens=5
+        idx_mapping=request_indices,
+        req_ids=request_ids,
+        num_tokens=5,
+        query_start_loc_np=query_starts,
+        is_prefilling_np=is_prefilling,
     )
     attn_metadata = {"layer": object()}
     connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
@@ -93,6 +100,8 @@ def test_load_start_phase(
     kwargs = start_load_kv.call_args.kwargs
     assert kwargs["request_state_indices"] is request_indices
     assert kwargs["request_ids"] is request_ids
+    assert kwargs["request_query_start_loc"] is query_starts
+    assert kwargs["request_is_prefilling"] is is_prefilling
     assert kwargs["num_tokens"] == 5
     assert kwargs["scheduler_output"] is output
     assert kwargs["attn_metadata"] is attn_metadata

@@ -9,7 +9,10 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from vllm.distributed.parallel_state import GroupCoordinator
-from vllm.v1.attention.backends.aissd_tp import run_tp_ssd_selector
+from vllm.v1.attention.backends.aissd_tp import (
+    build_tp_attention_metadata,
+    run_tp_ssd_selector,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -32,6 +35,7 @@ def _run_workers(rank: int, tp_size: int, rendezvous: str) -> None:
     )
     try:
         _check_worker_selection(tp, rank, tp_size)
+        _check_mixed_worker_selection(tp, rank, tp_size)
     finally:
         tp.destroy()
         dist.destroy_process_group()
@@ -47,11 +51,14 @@ def _check_worker_selection(tp: GroupCoordinator, rank: int, tp_size: int) -> No
     context = {
         "block_size": 2,
         "chunk_size": 4,
-        "aissd_tp_prefix_tokens": 12,
+        "req_ids": ["warm"],
+        "aissd_tp_prefix_tokens": (12,),
+        "aissd_tp_query_rows": (0,),
+        "aissd_tp_num_tokens": 1,
         "slot_mapping_table": slot_map,
         "local_block_table": tail,
-        "host_local_blocks": 2,
-        "host_local_tokens": 3,
+        "local_block_lens": torch.tensor([2], dtype=torch.int32),
+        "local_token_lens": torch.tensor([3], dtype=torch.int32),
         "selected_block_table": torch.full((1, 6), -1, dtype=torch.int32),
         "selected_block_lens": torch.zeros(1, dtype=torch.int32),
         "selected_ready_flags": torch.zeros(1, dtype=torch.int32),
@@ -82,7 +89,7 @@ def _check_worker_selection(tp: GroupCoordinator, rank: int, tp_size: int) -> No
         context["fa_seq_lens"].fill_(11)
 
     query = torch.arange(rank * 4, rank * 4 + 4, dtype=torch.bfloat16).reshape(1, 2, 2)
-    assert run_tp_ssd_selector(tp, query, context, fake_ssd_rpc) == [8, 0]
+    assert run_tp_ssd_selector(tp, query, context, fake_ssd_rpc) == [[8, 0]]
     assert calls == (1 if rank == 0 else 0)
     assert torch.equal(context["fa_block_table"], fa_blocks)
     assert torch.equal(context["selected_block_table"][0, :4], fa_blocks[0, :4])
@@ -101,6 +108,133 @@ def _check_worker_selection(tp: GroupCoordinator, rank: int, tp_size: int) -> No
         slot_map[0, 8] = -1
     with pytest.raises(RuntimeError, match="block mapping failed on rank 1"):
         run_tp_ssd_selector(tp, query, context, fake_ssd_rpc)
+
+
+@torch.inference_mode()
+def _check_mixed_worker_selection(
+    tp: GroupCoordinator, rank: int, tp_size: int
+) -> None:
+    # Each request has distinct Q, chunk IDs and KV pages. The dense prefill
+    # occupies three token rows between two sparse rows in the model batch.
+    query_rows = (0, *range(4, tp_size + 3))
+    num_tokens = tp_size + 3
+    full_q = (
+        torch.arange(num_tokens * tp_size * 4)
+        .reshape(num_tokens, tp_size, 2, 2)
+        .to(torch.bfloat16)
+    )
+    row_offsets = torch.arange(tp_size, dtype=torch.int32)[:, None] * 32
+    rank_offsets = row_offsets + rank * 256
+    prefix = rank_offsets + torch.tensor([[3, 6, 11, 7]])
+    tail = rank_offsets + 15
+    selected = torch.cat((prefix[0:1, :2], prefix[1:, 2:]), dim=0)
+    fa_blocks = torch.cat((selected, tail), dim=1)
+    context = {
+        "block_size": 2,
+        "chunk_size": 4,
+        "req_ids": [f"warm-{i}" for i in range(tp_size)],
+        "aissd_tp_prefix_tokens": (8,) * tp_size,
+        "aissd_tp_query_rows": query_rows,
+        "aissd_tp_num_tokens": num_tokens,
+        "slot_mapping_table": (prefix.unsqueeze(-1) * 2 + torch.arange(2)).reshape(
+            tp_size, -1
+        ),
+        "local_block_table": tail,
+        "local_block_lens": torch.ones(tp_size, dtype=torch.int32),
+        "local_token_lens": torch.arange(tp_size, dtype=torch.int32) % 2 + 1,
+        "selected_block_table": torch.full((tp_size, 3), -1, dtype=torch.int32),
+        "selected_block_lens": torch.zeros(tp_size, dtype=torch.int32),
+        "selected_ready_flags": torch.zeros(tp_size, dtype=torch.int32),
+        "fa_block_table": torch.zeros((tp_size, 3), dtype=torch.int32),
+        "fa_block_lens": torch.zeros(tp_size, dtype=torch.int32),
+        "fa_seq_lens": torch.zeros(tp_size, dtype=torch.int32),
+        "fa_max_seq_len": 6,
+    }
+
+    def fake_ssd_rpc(query: torch.Tensor) -> None:
+        assert rank == 0
+        assert torch.equal(query, full_q[list(query_rows)].flatten(1, 2))
+        context["aissd_candidate_count"] = torch.full((tp_size,), 2)
+        context["aissd_candidate_chunk_ids"] = row_offsets + torch.tensor([[6, 9]])
+        context["aissd_candidate_token_start"] = torch.tensor([[0, 4]]).repeat(
+            tp_size, 1
+        )
+        chosen = row_offsets + 9
+        chosen[0] = 6
+        context["aissd_rpc_selected_chunk_ids"] = chosen
+        context["aissd_rpc_selected_chunk_lens"] = torch.ones(tp_size)
+        context["selected_block_table"][:, :2].copy_(selected)
+        context["selected_block_lens"].fill_(2)
+        context["selected_ready_flags"].fill_(1)
+        context["fa_block_table"].copy_(fa_blocks)
+        context["fa_block_lens"].fill_(3)
+        context["fa_seq_lens"].copy_(context["local_token_lens"] + 4)
+
+    assert run_tp_ssd_selector(tp, full_q[:, rank], context, fake_ssd_rpc) == (
+        [[0]] + [[4]] * (tp_size - 1)
+    )
+    assert torch.equal(context["fa_block_table"], fa_blocks)
+    assert context["host_selected_blocks_per_req"] == (2,) * tp_size
+    assert context["fa_seq_lens"].tolist() == [5 + i % 2 for i in range(tp_size)]
+
+
+def test_tp_attention_metadata_preserves_dense_prefill() -> None:
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    dense_table = torch.arange(15, dtype=torch.int32).reshape(3, 5)
+    dense_lens = torch.full((3,), 9, dtype=torch.int32)
+    dense_meta = FlashAttentionMetadata(
+        num_actual_tokens=5,
+        max_query_len=3,
+        query_start_loc=torch.tensor([0, 1, 4, 5], dtype=torch.int32),
+        max_seq_len=9,
+        seq_lens=dense_lens,
+        block_table=dense_table,
+        slot_mapping=torch.arange(5),
+        scheduler_metadata=torch.ones(1),
+    )
+    fa_blocks = torch.tensor([[7, 2, 21], [11, 3, 22]], dtype=torch.int32)
+    sparse_lens = torch.tensor([5, 6], dtype=torch.int32)
+    context = {
+        "aissd_tp_batch_rows": (0, 2),
+        "fa_block_table": fa_blocks,
+        "fa_seq_lens": sparse_lens,
+    }
+    sparse_meta = build_tp_attention_metadata(dense_meta, context)
+    assert sparse_meta.causal is True
+    assert sparse_meta.scheduler_metadata is None
+    assert sparse_meta.query_start_loc is dense_meta.query_start_loc
+    assert sparse_meta.max_query_len == 3
+    assert torch.equal(sparse_meta.block_table[[0, 2], :3], fa_blocks)
+    assert torch.equal(sparse_meta.seq_lens[[0, 2]], sparse_lens)
+    assert torch.equal(sparse_meta.block_table[1], dense_table[1])
+    assert sparse_meta.seq_lens[1] == 9
+    assert dense_meta.seq_lens.tolist() == [9, 9, 9]
+
+
+def test_tp_attention_metadata_all_sparse_decode() -> None:
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    metadata = FlashAttentionMetadata(
+        num_actual_tokens=2,
+        max_query_len=1,
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        max_seq_len=12,
+        seq_lens=torch.tensor([11, 12], dtype=torch.int32),
+        block_table=torch.arange(12, dtype=torch.int32).reshape(2, 6),
+        slot_mapping=torch.arange(2),
+    )
+    context = {
+        "aissd_tp_batch_rows": (0, 1),
+        "fa_block_table": torch.tensor([[1, 3, 5], [6, 8, 10]]),
+        "fa_seq_lens": torch.tensor([5, 6]),
+        "fa_max_seq_len": 6,
+    }
+    compact = build_tp_attention_metadata(metadata, context)
+    assert compact.causal is False
+    assert compact.block_table.tolist() == [[1, 3, 5], [6, 8, 10]]
+    assert compact.seq_lens.tolist() == [5, 6]
+    assert compact.max_seq_len == 6
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])

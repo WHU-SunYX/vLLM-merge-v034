@@ -39,7 +39,10 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
-from vllm.v1.attention.backends.aissd_tp import run_tp_ssd_selector
+from vllm.v1.attention.backends.aissd_tp import (
+    build_tp_attention_metadata,
+    run_tp_ssd_selector,
+)
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionMetadata,
@@ -5550,10 +5553,13 @@ def _aissd_run_tp_selector(
 
     start = time.perf_counter()
     profile = _sparse_profile_begin("aissd_selector_op", layer_name, query)
-    starts = run_tp_ssd_selector(get_tp_group(), query, step_context, select_on_leader)
+    starts_by_request = run_tp_ssd_selector(
+        get_tp_group(), query, step_context, select_on_leader
+    )
     _sparse_profile_end(profile, step_context, query, impl=backend_name)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
-    token_step = _aissd_token_reuse_virtual_step(step_context, generation, layer_id)
+    request_steps = step_context["aissd_tp_decode_steps"]
+    token_step = request_steps[0]
     step_context.update(
         aissd_selector_ms=elapsed_ms,
         aissd_selector_reused=False,
@@ -5567,30 +5573,41 @@ def _aissd_run_tp_selector(
     if tp_rank == 0 and _aissd_selector_stats_enabled():
         logger.info(
             "[aissd-selector-latency] layer=%s generation=%d backend=%s "
-            "elapsed_ms=%.3f active_reqs=1 candidates=%d top_n=%s "
-            "reuse_layers=False token_reuse_strategy=none token_step=%d tp_size=%d",
+            "elapsed_ms=%.3f active_reqs=%d candidates=%d top_n=%s "
+            "reuse_layers=False token_reuse_strategy=none token_step=%d tp_size=%d "
+            "candidate_counts=%s",
             layer_name,
             generation,
             backend_name,
             elapsed_ms,
+            len(starts_by_request),
             int(step_context["aissd_candidate_count"][0]),
             step_context.get("top_n_chunks"),
             token_step,
             tp_size,
+            step_context["aissd_candidate_count"].tolist(),
         )
     if _sparse_kv_debug_enabled():
-        logger.info(
-            "[aissd-tp-selector] rank=%d tp_size=%d req_id=%s layer=%d "
-            "token_step=%d chunk_starts=%s remote_blocks=%s tail_tokens=%s",
-            tp_rank,
-            tp_size,
-            step_context["req_ids"][0],
-            layer_id,
-            token_step,
-            starts,
-            step_context["host_selected_blocks"],
-            step_context["host_local_tokens"],
-        )
+        for req_id, req_step, starts, blocks, tail in zip(
+            step_context["req_ids"],
+            request_steps,
+            starts_by_request,
+            step_context["host_selected_blocks_per_req"],
+            step_context["local_token_lens"][: len(starts_by_request)].tolist(),
+            strict=True,
+        ):
+            logger.info(
+                "[aissd-tp-selector] rank=%d tp_size=%d req_id=%s layer=%d "
+                "token_step=%d chunk_starts=%s remote_blocks=%s tail_tokens=%s",
+                tp_rank,
+                tp_size,
+                req_id,
+                layer_id,
+                req_step,
+                starts,
+                blocks,
+                tail,
+            )
     return elapsed_ms
 
 
@@ -6876,7 +6893,6 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
         A suffix-prefill is routed to dense FA only when the connector confirms
         that the complete LMCache prefix was restored first.
         """
-        q_tokens = int(query.shape[0])
         try:
             host_active_reqs = int(step_context.get("host_active_reqs", 0) or 0)
         except Exception:
@@ -6887,6 +6903,11 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
             return False, "missing_local_suffix_block_metadata"
         if not bool(step_context.get("host_sparse_decode_ready", False)):
             return False, "suffix_or_chunked_prefill_requires_dense_attention"
+        q_tokens = (
+            host_active_reqs
+            if int(step_context.get("aissd_tp_size", 1)) > 1
+            else int(query.shape[0])
+        )
 
         fa_block_table = step_context.get("fa_block_table")
         fa_block_lens = step_context.get("fa_block_lens")
@@ -6945,6 +6966,8 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         prepare_t0 = time.perf_counter()
         q_tokens = int(query.shape[0])
+        tp = int(step_context.get("aissd_tp_size", 1)) > 1
+        sparse_rows = int(step_context["host_active_reqs"]) if tp else q_tokens
         fa_block_table = step_context.get("fa_block_table")
         fa_seq_lens = step_context.get("fa_seq_lens")
         fa_query_start_loc = step_context.get("fa_query_start_loc")
@@ -6954,7 +6977,10 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
             or not isinstance(fa_query_start_loc, torch.Tensor)
         ):
             raise RuntimeError("sparse FA-varlen metadata tensors are missing")
-        if q_tokens + 1 > int(fa_query_start_loc.shape[0]) or q_tokens > int(fa_block_table.shape[0]):
+        if (
+            sparse_rows + 1 > fa_query_start_loc.shape[0]
+            or sparse_rows > fa_block_table.shape[0]
+        ):
             raise RuntimeError(
                 "sparse FA-varlen persistent metadata capacity is too small: "
                 f"q_tokens={q_tokens}, block_table_rows={tuple(fa_block_table.shape)}, "
@@ -6968,12 +6994,17 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
         # FlashAttentionMetadata instead of returning output.fill_(0); otherwise
         # the captured graph would not contain a FlashAttention varlen op that
         # can consume runtime-updated selected-block metadata.
-        sparse_block_table = fa_block_table[:q_tokens]
-        sparse_seq_lens = fa_seq_lens[:q_tokens]
-        sparse_query_start_loc = fa_query_start_loc[: q_tokens + 1]
+        sparse_block_table = fa_block_table[:sparse_rows]
+        sparse_seq_lens = fa_seq_lens[:sparse_rows]
+        sparse_query_start_loc = fa_query_start_loc[: sparse_rows + 1]
         sparse_max_seq_len = int(step_context.get("fa_max_seq_len", 1) or 1)
 
-        if attn_metadata is None:
+        if tp:
+            if not isinstance(attn_metadata, FlashAttentionMetadata):
+                raise RuntimeError("SSD Sparse KV TP requires FlashAttention metadata")
+            sparse_meta = build_tp_attention_metadata(attn_metadata, step_context)
+            sparse_max_seq_len = sparse_meta.max_seq_len
+        elif attn_metadata is None:
             sparse_meta = FlashAttentionMetadata(
                 num_actual_tokens=q_tokens,
                 max_query_len=1,
