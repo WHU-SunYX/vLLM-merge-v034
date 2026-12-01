@@ -5554,40 +5554,65 @@ def _aissd_run_tp_selector(
     start = time.perf_counter()
     profile = _sparse_profile_begin("aissd_selector_op", layer_name, query)
     starts_by_request = run_tp_ssd_selector(
-        get_tp_group(), query, step_context, select_on_leader
+        get_tp_group(), query, step_context, select_on_leader, layer_id=layer_id
     )
     _sparse_profile_end(profile, step_context, query, impl=backend_name)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
+    reuse_layers = bool(step_context.get("aissd_selector_layer_reuse"))
+    source_layer_id = (
+        step_context["aissd_indexcache_source_layers"][layer_id]
+        if reuse_layers
+        else layer_id
+    )
+    reused = source_layer_id != layer_id
+    selector_ms = 0.0 if reused else elapsed_ms
     request_steps = step_context["aissd_tp_decode_steps"]
     token_step = request_steps[0]
     step_context.update(
-        aissd_selector_ms=elapsed_ms,
-        aissd_selector_reused=False,
-        aissd_selector_real_layer=layer_name,
-        aissd_selector_real_layer_id=layer_id,
+        aissd_selector_ms=selector_ms,
+        aissd_selector_reused=reused,
+        aissd_selector_real_layer=(
+            step_context["aissd_selector_real_layer"] if reused else layer_name
+        ),
+        aissd_selector_real_layer_id=source_layer_id,
         aissd_selector_real_generation=generation,
-        aissd_selector_reuse_strategy="none",
+        aissd_selector_reuse_source_layer_id=source_layer_id,
+        aissd_selector_reuse_strategy="static" if reuse_layers else "none",
         aissd_selector_token_reuse_strategy="none",
         aissd_selector_token_step=token_step,
     )
     if tp_rank == 0 and _aissd_selector_stats_enabled():
-        logger.info(
-            "[aissd-selector-latency] layer=%s generation=%d backend=%s "
-            "elapsed_ms=%.3f active_reqs=%d candidates=%d top_n=%s "
-            "reuse_layers=False token_reuse_strategy=none token_step=%d tp_size=%d "
-            "candidate_counts=%s",
-            layer_name,
-            generation,
-            backend_name,
-            elapsed_ms,
-            len(starts_by_request),
-            int(step_context["aissd_candidate_count"][0]),
-            step_context.get("top_n_chunks"),
-            token_step,
-            tp_size,
-            step_context["aissd_candidate_count"].tolist(),
-        )
+        if reused:
+            logger.info(
+                "[aissd-selector-op] reuse layer=%s layer_id=%d generation=%d "
+                "strategy=static source_layer_id=%d active_reqs=%d tp_size=%d",
+                layer_name,
+                layer_id,
+                generation,
+                source_layer_id,
+                len(starts_by_request),
+                tp_size,
+            )
+        else:
+            logger.info(
+                "[aissd-selector-latency] layer=%s generation=%d backend=%s "
+                "elapsed_ms=%.3f active_reqs=%d candidates=%d top_n=%s "
+                "reuse_layers=%s token_reuse_strategy=none token_step=%d "
+                "tp_size=%d candidate_counts=%s",
+                layer_name,
+                generation,
+                backend_name,
+                selector_ms,
+                len(starts_by_request),
+                int(step_context["aissd_candidate_count"][0]),
+                step_context.get("top_n_chunks"),
+                reuse_layers,
+                token_step,
+                tp_size,
+                step_context["aissd_candidate_count"].tolist(),
+            )
     if _sparse_kv_debug_enabled():
+        event = "aissd-tp-layer-reuse" if reused else "aissd-tp-selector"
         for req_id, req_step, starts, blocks, tail in zip(
             step_context["req_ids"],
             request_steps,
@@ -5597,8 +5622,10 @@ def _aissd_run_tp_selector(
             strict=True,
         ):
             logger.info(
-                "[aissd-tp-selector] rank=%d tp_size=%d req_id=%s layer=%d "
-                "token_step=%d chunk_starts=%s remote_blocks=%s tail_tokens=%s",
+                "[%s] rank=%d tp_size=%d req_id=%s layer=%d "
+                "token_step=%d chunk_starts=%s remote_blocks=%s tail_tokens=%s "
+                "generation=%d source_layer_id=%d",
+                event,
                 tp_rank,
                 tp_size,
                 req_id,
@@ -5607,8 +5634,10 @@ def _aissd_run_tp_selector(
                 starts,
                 blocks,
                 tail,
+                generation,
+                source_layer_id,
             )
-    return elapsed_ms
+    return selector_ms
 
 
 def _maybe_run_aissd_selector_op(

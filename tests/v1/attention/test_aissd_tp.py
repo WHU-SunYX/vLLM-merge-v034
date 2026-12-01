@@ -150,8 +150,11 @@ def _check_mixed_worker_selection(
         "fa_seq_lens": torch.zeros(tp_size, dtype=torch.int32),
         "fa_max_seq_len": 6,
     }
+    calls = 0
 
     def fake_ssd_rpc(query: torch.Tensor) -> None:
+        nonlocal calls
+        calls += 1
         assert rank == 0
         assert torch.equal(query, full_q[list(query_rows)].flatten(1, 2))
         context["aissd_candidate_count"] = torch.full((tp_size,), 2)
@@ -170,12 +173,36 @@ def _check_mixed_worker_selection(
         context["fa_block_lens"].fill_(3)
         context["fa_seq_lens"].copy_(context["local_token_lens"] + 4)
 
-    assert run_tp_ssd_selector(tp, full_q[:, rank], context, fake_ssd_rpc) == (
-        [[0]] + [[4]] * (tp_size - 1)
-    )
+    query = full_q[:, rank]
+    expected = [[0]] + [[4]] * (tp_size - 1)
+    assert run_tp_ssd_selector(tp, query, context, fake_ssd_rpc) == expected
     assert torch.equal(context["fa_block_table"], fa_blocks)
     assert context["host_selected_blocks_per_req"] == (2,) * tp_size
     assert context["fa_seq_lens"].tolist() == [5 + i % 2 for i in range(tp_size)]
+
+    context.update(
+        context_generation=1,
+        aissd_tp_decode_steps=tuple(range(tp_size)),
+        aissd_selector_layer_reuse=True,
+        aissd_indexcache_source_layers=(0, 0, 2, 2),
+    )
+    for full, shared in ((0, 1), (2, 3)):
+        initial_calls = calls
+        assert (
+            run_tp_ssd_selector(tp, query, context, fake_ssd_rpc, layer_id=full)
+            == expected
+        )
+        assert (
+            run_tp_ssd_selector(tp, query, context, fake_ssd_rpc, layer_id=shared)
+            == expected
+        )
+        assert torch.equal(context["fa_block_table"], fa_blocks)
+        assert calls - initial_calls == (1 if rank == 0 else 0)
+
+    # Persistent tables from the previous step must never satisfy an S layer.
+    context["context_generation"] += 1
+    with pytest.raises(RuntimeError, match="current step's selection from F layer 2"):
+        run_tp_ssd_selector(tp, query, context, fake_ssd_rpc, layer_id=3)
 
 
 def test_tp_attention_metadata_preserves_dense_prefill() -> None:

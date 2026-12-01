@@ -82,11 +82,15 @@ def run_tp_ssd_selector(
     query: torch.Tensor,
     context: dict[str, Any],
     select_on_leader: Callable[[torch.Tensor], None],
+    *,
+    layer_id: int | None = None,
 ) -> list[list[int]]:
-    """Gather one Q per sparse decode row and share its selected chunks.
+    """Select chunks on an F layer or reuse its selection on an S layer.
 
-    Rank 0's native op returns the selected chunks in sparse row order.
-    Followers map the results through their own per-request slot mappings.
+    Gather Q across ranks and have rank 0 share chunk starts in sparse row
+    order. Followers map them to their local KV pages. With a static layer
+    policy, these tables stay valid until the next F layer or model step.
+    The current layer still attends to its own KV.
     """
     query_rows = context["aissd_tp_query_rows"]
     request_ids = context["req_ids"]
@@ -97,6 +101,27 @@ def run_tp_ssd_selector(
         or len(query_rows) != len(request_ids)
     ):
         raise RuntimeError("SSD Sparse KV TP query does not match the model batch")
+
+    selection_key = None
+    if context.get("aissd_selector_layer_reuse"):
+        source_layers = context["aissd_indexcache_source_layers"]
+        if layer_id is None or not 0 <= layer_id < len(source_layers):
+            raise RuntimeError("SSD Sparse KV TP needs a valid static layer policy")
+        source_layer_id = source_layers[layer_id]
+        selection_key = (
+            context["context_generation"],
+            source_layer_id,
+            tuple(zip(request_ids, context["aissd_tp_decode_steps"], strict=True)),
+        )
+        if source_layer_id != layer_id:
+            cached = context.get("aissd_tp_layer_selection")
+            if cached is None or cached[0] != selection_key:
+                raise RuntimeError(
+                    f"SSD Sparse KV TP layer {layer_id} needs the current step's "
+                    f"selection from F layer {source_layer_id}"
+                )
+            return cached[1]
+
     if len(query_rows) != query.shape[0]:
         indices = torch.tensor(query_rows, dtype=torch.long, device=query.device)
         query = query.index_select(0, indices)
@@ -160,6 +185,8 @@ def run_tp_ssd_selector(
         host_selected_chunks_per_req=selected_chunks,
         host_selected_blocks_source="tp_selected_chunks",
     )
+    if selection_key is not None:
+        context["aissd_tp_layer_selection"] = (selection_key, starts_by_request)
     return starts_by_request
 
 
