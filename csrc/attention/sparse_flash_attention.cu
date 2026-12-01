@@ -453,6 +453,7 @@ constexpr uint32_t AISSD_SPARSE_KV_MAX_CANDIDATES = 512;
 constexpr uint32_t AISSD_SPARSE_KV_MAX_EXTENTS_PER_CANDIDATE = 64;
 constexpr uint32_t AISSD_SPARSE_KV_MAX_SELECTED_CHUNKS = 256;
 constexpr uint32_t AISSD_SPARSE_KV_MAX_SELECTED_BLOCKS = 4096;
+constexpr int64_t AISSD_SPARSE_KV_MAX_BATCH_REQUESTS = 4;
 
 #pragma pack(push, 1)
 struct AissdSparseKvExtent {
@@ -530,11 +531,15 @@ static_assert(sizeof(AissdSparseKvRunResp) == 18488,
 using AissdRunNativeExtentsFn = int (*)(const void*, uint32_t,
                                         const AissdSparseKvNativeRunReq*,
                                         AissdSparseKvRunResp*, int);
+using AissdRunNativeExtentsBatchFn = int (*)(const void* const*,
+                                             const AissdSparseKvNativeRunReq*,
+                                             AissdSparseKvRunResp*, uint32_t, int);
 using AissdRpcInitFn = int (*)();
 
 struct AissdClientApi {
   void* handle = nullptr;
   AissdRunNativeExtentsFn run = nullptr;
+  AissdRunNativeExtentsBatchFn run_batch = nullptr;
 };
 
 AissdClientApi& get_aissd_client() {
@@ -554,6 +559,8 @@ AissdClientApi& get_aissd_client() {
     if (!api.run) {
       throw std::runtime_error("dlsym aissd_sparse_kv_run_native_extents failed");
     }
+    api.run_batch = reinterpret_cast<AissdRunNativeExtentsBatchFn>(
+        dlsym(api.handle, "aissd_sparse_kv_run_native_extents_batch"));
     using CheckAbiFn = int (*)(uint32_t, uint32_t, uint32_t);
     auto check_abi = reinterpret_cast<CheckAbiFn>(
         dlsym(api.handle, "aissd_sparse_kv_check_native_abi"));
@@ -932,7 +939,13 @@ void aissd_sparse_kv_select(
   std::vector<int32_t> out_fa_block_lens(fa_block_lens.numel(), 0);
   std::vector<int32_t> out_fa_lens(fa_seq_lens.numel(), 1);
 
-  for (int64_t r = 0; r < reqs; ++r) {
+  const bool batch_rpc = reqs > 1 && aissd_env_truthy("AISSD_SPARSE_KV_ASYNC_RPC");
+  TORCH_CHECK(!batch_rpc || api.run_batch,
+              "AISSD_SPARSE_KV_ASYNC_RPC=1 requires a batch-capable "
+              "libaissd_sparse_kv_client.so");
+
+  auto prepare_request = [&](int64_t r, std::vector<uint8_t>& q_host,
+                             AissdSparseKvNativeRunReq& req) {
     const int64_t cand_n = aissd_elem_i64_cpu(cand_count_cpu, r);
     TORCH_CHECK(cand_n > 0, "aissd_sparse_kv_select: candidate_count is zero");
     TORCH_CHECK(cand_n <= AISSD_SPARSE_KV_MAX_CANDIDATES,
@@ -946,7 +959,7 @@ void aissd_sparse_kv_select(
     const int64_t q_bytes_i64 = q_one.numel() * q_one.element_size();
     TORCH_CHECK(q_bytes_i64 > 0 && q_bytes_i64 <= UINT32_MAX,
                 "aissd_sparse_kv_select: invalid single-token q_bytes=", q_bytes_i64);
-    std::vector<uint8_t> q_host(static_cast<size_t>(q_bytes_i64));
+    q_host.resize(static_cast<size_t>(q_bytes_i64));
     aissd_check_cuda(cudaMemcpyAsync(q_host.data(), q_one.data_ptr(), q_bytes_i64,
                                      cudaMemcpyDeviceToHost, stream),
                      "aissd_sparse_kv_select: copy q tail D2H");
@@ -955,9 +968,6 @@ void aissd_sparse_kv_select(
     const uint32_t q_dtype = aissd_query_dtype_code(q_one);
     const uint32_t q_bytes = static_cast<uint32_t>(q_bytes_i64);
 
-    auto req_storage = std::make_unique<AissdSparseKvNativeRunReq>();
-    auto& req = *req_storage;
-    AissdSparseKvRunResp resp{};
     req.cmd = CMD_SPARSE_KV_RUN_NATIVE_EXTENTS;
     req.version = AISSD_SPARSE_KV_NATIVE_PROTOCOL_VERSION;
     req.job_id = aissd_job_id(layer_id, r);
@@ -1020,13 +1030,10 @@ void aissd_sparse_kv_select(
                          req.request_id,
                          q_trace_seq);
     }
+  };
 
-    const int rc = api.run(q_host.data(), static_cast<uint32_t>(q_bytes), &req, &resp,
-                           static_cast<int>(timeout_ms));
-    TORCH_CHECK(rc == 0 && resp.status == 0,
-                "aissd_sparse_kv_run_native_extents failed rc=", rc,
-                " status=", resp.status, " error_code=", resp.error_code);
-
+  auto apply_response = [&](int64_t r, const AissdSparseKvNativeRunReq& req,
+                            const AissdSparseKvRunResp& resp) {
     TORCH_CHECK(resp.version == AISSD_SPARSE_KV_NATIVE_PROTOCOL_VERSION &&
                     resp.selected_chunk_count <= AISSD_SPARSE_KV_MAX_SELECTED_CHUNKS &&
                     resp.selected_chunk_count <= req.top_n_chunks &&
@@ -1045,7 +1052,7 @@ void aissd_sparse_kv_select(
     int64_t out_len = 0;
     for (uint32_t si = 0; si < resp.selected_chunk_count && out_len < max_blocks; ++si) {
       const uint32_t chunk_id = resp.selected_chunk_ids[si];
-      for (int64_t c = 0; c < cand_n && out_len < max_blocks; ++c) {
+      for (int64_t c = 0; c < req.candidate_chunk_count && out_len < max_blocks; ++c) {
         if (static_cast<uint32_t>(aissd_elem2_i64_cpu(chunk_ids_cpu, r, c)) != chunk_id) continue;
         const int64_t blen = aissd_elem2_i64_cpu(block_lens_cpu, r, c);
         for (int64_t b = 0; b < blen && out_len < max_blocks; ++b) {
@@ -1117,6 +1124,38 @@ void aissd_sparse_kv_select(
     out_fa_block_lens[r] = static_cast<int32_t>(fa_out_len);
     out_fa_lens[r] = static_cast<int32_t>(
         out_len * block_size + local_token_count);
+  };
+
+  const int64_t wave_size = batch_rpc ? AISSD_SPARSE_KV_MAX_BATCH_REQUESTS : 1;
+  for (int64_t base = 0; base < reqs; base += wave_size) {
+    const uint32_t count =
+        static_cast<uint32_t>(std::min(wave_size, reqs - base));
+    std::vector<AissdSparseKvNativeRunReq> requests(count);
+    std::vector<AissdSparseKvRunResp> responses(count);
+    std::vector<std::vector<uint8_t>> queries(count);
+    std::vector<const void*> query_ptrs(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      prepare_request(base + i, queries[i], requests[i]);
+      query_ptrs[i] = queries[i].data();
+    }
+
+    if (count > 1) {
+      const int rc = api.run_batch(query_ptrs.data(), requests.data(),
+                                   responses.data(), count, static_cast<int>(timeout_ms));
+      TORCH_CHECK(rc == 0, "AISSD native batch RPC failed rc=", rc,
+                  " layer=", layer_id, " first_row=", base);
+    } else {
+      const auto& req = requests.front();
+      auto& resp = responses.front();
+      const int rc = api.run(query_ptrs.front(), req.q_bytes, &req, &resp,
+                             static_cast<int>(timeout_ms));
+      TORCH_CHECK(rc == 0 && resp.status == 0,
+                  "aissd_sparse_kv_run_native_extents failed rc=", rc,
+                  " status=", resp.status, " error_code=", resp.error_code);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      apply_response(base + i, requests[i], responses[i]);
+    }
   }
 
   aissd_check_cuda(cudaMemcpyAsync(selected_block_table.data_ptr(), out_table.data(),

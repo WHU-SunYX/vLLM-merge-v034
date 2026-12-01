@@ -85,7 +85,7 @@ def run_tp_ssd_selector(
 ) -> list[list[int]]:
     """Gather one Q per sparse decode row and share its selected chunks.
 
-    Rank 0's native op issues the RPCs synchronously in sparse row order.
+    Rank 0's native op returns the selected chunks in sparse row order.
     Followers map the results through their own per-request slot mappings.
     """
     query_rows = context["aissd_tp_query_rows"]
