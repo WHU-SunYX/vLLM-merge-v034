@@ -9,6 +9,8 @@ request.  Instead, LMCache prepares a step-level sparse KV context in
 KVConnector.pre_forward(), and this backend calls a C++/CUDA custom op that
 consumes the real per-layer Q tensor plus that step context.
 
+The eager TP path can use per-request Q drift on rank 0 to skip SSD RPCs.
+
 If the custom op is not registered, this backend fails fast when full KV load is
 disabled, and can optionally fall back to FlashAttention only in debug/dry-run
 mode where full KV remains available.
@@ -40,8 +42,11 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.aissd_tp import (
+    NATIVE_SELECTOR_ROW_TENSORS,
+    TPTokenSelection,
     build_tp_attention_metadata,
     run_tp_ssd_selector,
+    select_tp_tokens,
 )
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
@@ -5482,32 +5487,7 @@ def _aissd_run_native_selector(
     vllm_ops.aissd_sparse_kv_select(
         query,
         step_context["active_reqs"],
-        step_context["req_token_lens"],
-        step_context["req_lmcache_cached_tokens"],
-        step_context["aissd_candidate_count"],
-        step_context["aissd_candidate_chunk_ids"],
-        step_context["aissd_candidate_block_ids"],
-        step_context["aissd_candidate_block_lens"],
-        step_context["aissd_candidate_token_start"],
-        step_context["aissd_candidate_token_end"],
-        step_context["aissd_candidate_dtype"],
-        step_context["aissd_candidate_fmt"],
-        step_context["aissd_candidate_ndim"],
-        step_context["aissd_candidate_shape"],
-        step_context["aissd_candidate_extent_count"],
-        step_context["aissd_candidate_extent_lba"],
-        step_context["aissd_candidate_extent_bytes"],
-        step_context["local_block_table"],
-        step_context["local_block_lens"],
-        step_context["local_token_lens"],
-        step_context["selected_block_table"],
-        step_context["selected_block_lens"],
-        step_context["selected_ready_flags"],
-        step_context["fa_block_table"],
-        step_context["fa_block_lens"],
-        step_context["fa_seq_lens"],
-        step_context["aissd_rpc_selected_chunk_ids"],
-        step_context["aissd_rpc_selected_chunk_lens"],
+        *(step_context[name] for name in NATIVE_SELECTOR_ROW_TENSORS),
         layer_id,
         backend,
         int(num_heads),
@@ -5538,17 +5518,45 @@ def _aissd_run_tp_selector(
     generation = int(step_context["context_generation"])
     backend_name = step_context["aissd_selector_backend"]
 
-    def select_on_leader(full_query: torch.Tensor) -> None:
-        _aissd_select_candidate_tensors_for_layer(step_context, layer_id)
-        _aissd_ensure_rpc_selected_chunk_buffers(step_context)
+    token_reuse = _aissd_token_reuse_is_q_drift()
+    token_strategy = "q_drift" if token_reuse else "none"
+
+    def native_select(
+        full_query: torch.Tensor, selection_context: dict[str, Any]
+    ) -> None:
         _aissd_run_native_selector(
             full_query,
-            step_context,
+            selection_context,
             layer_id,
             backend,
             num_heads * tp_size,
             num_kv_heads * tp_size,
             head_size,
+        )
+
+    def query_matches(current_q: torch.Tensor, anchor_q: torch.Tensor) -> bool:
+        cos, rel_l2, *_ = _aissd_compute_q_drift(current_q, anchor_q)
+        return (
+            math.isfinite(cos)
+            and math.isfinite(rel_l2)
+            and cos <= _aissd_q_drift_cos_threshold()
+            and rel_l2 <= _aissd_q_drift_rel_l2_threshold()
+        )
+
+    def select_on_leader(full_query: torch.Tensor) -> TPTokenSelection | None:
+        _aissd_select_candidate_tensors_for_layer(step_context, layer_id)
+        _aissd_ensure_rpc_selected_chunk_buffers(step_context)
+        if not token_reuse:
+            native_select(full_query, step_context)
+            return None
+        return select_tp_tokens(
+            full_query,
+            step_context,
+            layer_id,
+            _aissd_current_candidate_signature(step_context),
+            native_select,
+            query_matches,
+            _aissd_q_drift_max_staleness(),
         )
 
     start = time.perf_counter()
@@ -5578,7 +5586,7 @@ def _aissd_run_tp_selector(
         aissd_selector_real_generation=generation,
         aissd_selector_reuse_source_layer_id=source_layer_id,
         aissd_selector_reuse_strategy="static" if reuse_layers else "none",
-        aissd_selector_token_reuse_strategy="none",
+        aissd_selector_token_reuse_strategy=token_strategy,
         aissd_selector_token_step=token_step,
     )
     if tp_rank == 0 and _aissd_selector_stats_enabled():
@@ -5594,23 +5602,40 @@ def _aissd_run_tp_selector(
                 tp_size,
             )
         else:
-            logger.info(
-                "[aissd-selector-latency] layer=%s generation=%d backend=%s "
-                "elapsed_ms=%.3f active_reqs=%d candidates=%d top_n=%s "
-                "reuse_layers=%s token_reuse_strategy=none token_step=%d "
-                "tp_size=%d candidate_counts=%s",
-                layer_name,
-                generation,
-                backend_name,
-                selector_ms,
-                len(starts_by_request),
-                int(step_context["aissd_candidate_count"][0]),
-                step_context.get("top_n_chunks"),
-                reuse_layers,
-                token_step,
-                tp_size,
-                step_context["aissd_candidate_count"].tolist(),
-            )
+            rpc_reqs = len(starts_by_request)
+            if token_reuse:
+                anchor_steps = step_context["aissd_tp_token_reused_from"]
+                rpc_reqs = anchor_steps.count(None)
+                logger.info(
+                    "[aissd-tp-token-reuse] layer=%d generation=%d req_ids=%s "
+                    "token_steps=%s anchor_steps=%s rpc_reqs=%d elapsed_ms=%.3f",
+                    layer_id,
+                    generation,
+                    step_context["req_ids"],
+                    request_steps,
+                    anchor_steps,
+                    rpc_reqs,
+                    selector_ms,
+                )
+            if rpc_reqs:
+                logger.info(
+                    "[aissd-selector-latency] layer=%s generation=%d backend=%s "
+                    "elapsed_ms=%.3f active_reqs=%d candidates=%d top_n=%s "
+                    "reuse_layers=%s token_reuse_strategy=%s token_step=%d "
+                    "tp_size=%d candidate_counts=%s",
+                    layer_name,
+                    generation,
+                    backend_name,
+                    selector_ms,
+                    len(starts_by_request),
+                    int(step_context["aissd_candidate_count"][0]),
+                    step_context.get("top_n_chunks"),
+                    reuse_layers,
+                    token_strategy,
+                    token_step,
+                    tp_size,
+                    step_context["aissd_candidate_count"].tolist(),
+                )
     if _sparse_kv_debug_enabled():
         event = "aissd-tp-layer-reuse" if reused else "aissd-tp-selector"
         for req_id, req_step, starts, blocks, tail in zip(

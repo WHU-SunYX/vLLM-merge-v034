@@ -10,8 +10,10 @@ import torch.multiprocessing as mp
 
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.v1.attention.backends.aissd_tp import (
+    NATIVE_SELECTOR_ROW_TENSORS,
     build_tp_attention_metadata,
     run_tp_ssd_selector,
+    select_tp_tokens,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -203,6 +205,112 @@ def _check_mixed_worker_selection(
     context["context_generation"] += 1
     with pytest.raises(RuntimeError, match="current step's selection from F layer 2"):
         run_tp_ssd_selector(tp, query, context, fake_ssd_rpc, layer_id=3)
+
+    _check_token_reuse(tp, context, full_q, prefix, tail)
+
+
+def _check_token_reuse(
+    tp: GroupCoordinator,
+    context: dict,
+    full_q: torch.Tensor,
+    prefix: torch.Tensor,
+    tail: torch.Tensor,
+) -> None:
+    """Only refresh misses and assemble the current pages on every rank."""
+    size = tp.world_size
+    rank = tp.rank_in_group
+    last = size - 1
+    query_rows = context["aissd_tp_query_rows"]
+    context["active_reqs"] = torch.tensor([size], dtype=torch.int32)
+    for name in NATIVE_SELECTOR_ROW_TENSORS:
+        context.setdefault(name, torch.zeros(size, dtype=torch.int32))
+
+    rpc_rows = []
+
+    def fake_ssd_rpc(query: torch.Tensor, rpc_context: dict) -> None:
+        rows = (rpc_context["aissd_candidate_chunk_ids"][:, 0] // 32).tolist()
+        assert int(rpc_context["active_reqs"][0]) == len(rows)
+        assert torch.equal(query, current_full_q[list(query_rows)][rows].flatten(1, 2))
+        assert rpc_context["req_token_lens"].numel() == len(rows)
+        rpc_rows.append(rows)
+
+        start = column * 2
+        pages = prefix[rows, start : start + 2]
+        rpc_context["aissd_rpc_selected_chunk_ids"][:, 0].copy_(
+            rpc_context["aissd_candidate_chunk_ids"][:, column]
+        )
+        rpc_context["aissd_rpc_selected_chunk_lens"].fill_(1)
+        rpc_context["selected_block_table"][:, :2].copy_(pages)
+        rpc_context["selected_block_lens"].fill_(2)
+        rpc_context["selected_ready_flags"].fill_(1)
+        rpc_context["fa_block_table"].copy_(torch.cat((pages, tail[rows]), dim=1))
+        rpc_context["fa_block_lens"].fill_(3)
+        rpc_context["fa_seq_lens"].copy_(rpc_context["local_token_lens"] + 4)
+
+    expected = [[0] for _ in range(size)]
+    current_full_q = full_q.clone()
+    for step, misses in enumerate(
+        (list(range(size)), [last], [], list(range(last)), [0, last])
+    ):
+        if step == 1:
+            current_full_q[query_rows[last]].neg_()
+        # Step 3 expires the original anchors. At step 4 a signature change
+        # forces row 0 to refresh and the last row reaches its expiry.
+        signatures = ((2 if step == 4 else 1),) + (1,) * last
+        context["context_generation"] += 1
+        context["aissd_tp_decode_steps"] = (step,) * size
+        column = int(step > 0)
+        for row in misses:
+            expected[row] = [4 * column]
+
+        def select_on_leader(
+            query: torch.Tensor, signatures: tuple[int, ...] = signatures
+        ):
+            return select_tp_tokens(
+                query, context, 0, signatures, fake_ssd_rpc, torch.equal, 3
+            )
+
+        rpc_rows.clear()
+        query = current_full_q[:, rank]
+        assert (
+            run_tp_ssd_selector(tp, query, context, select_on_leader, layer_id=0)
+            == expected
+        )
+        assert (
+            run_tp_ssd_selector(tp, query, context, select_on_leader, layer_id=1)
+            == expected
+        )
+        assert rpc_rows == ([misses] if rank == 0 and misses else [])
+        assert int(context["active_reqs"][0]) == size
+        for row, starts in enumerate(expected):
+            offset = starts[0] // 2
+            assert torch.equal(
+                context["fa_block_table"][row],
+                torch.cat((prefix[row, offset : offset + 2], tail[row])),
+            )
+
+    context["context_generation"] += 1
+    context["req_ids"].reverse()
+    context["aissd_tp_query_rows"] = query_rows[::-1]
+    context["aissd_tp_decode_steps"] = (5,) * size
+    for name in (*NATIVE_SELECTOR_ROW_TENSORS, "slot_mapping_table"):
+        context[name] = context[name].flip(0)
+    context["fa_block_table"].zero_()
+
+    def select_after_reordering(query: torch.Tensor):
+        return select_tp_tokens(
+            query, context, 0, (1,) * last + (2,), fake_ssd_rpc, torch.equal, 3
+        )
+
+    rpc_rows.clear()
+    assert (
+        run_tp_ssd_selector(tp, query, context, select_after_reordering, layer_id=0)
+        == expected[::-1]
+    )
+    assert rpc_rows == []
+    assert torch.equal(
+        context["fa_block_table"], torch.cat((prefix[:, 2:], tail), dim=1).flip(0)
+    )
 
 
 def test_tp_attention_metadata_preserves_dense_prefill() -> None:

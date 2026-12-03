@@ -3,7 +3,7 @@
 """Share one full-head SSD selection among the workers of a TP group."""
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -18,6 +18,54 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+# The row tensors passed between active_reqs and layer_id in the native ABI.
+NATIVE_SELECTOR_ROW_TENSORS = (
+    "req_token_lens",
+    "req_lmcache_cached_tokens",
+    "aissd_candidate_count",
+    "aissd_candidate_chunk_ids",
+    "aissd_candidate_block_ids",
+    "aissd_candidate_block_lens",
+    "aissd_candidate_token_start",
+    "aissd_candidate_token_end",
+    "aissd_candidate_dtype",
+    "aissd_candidate_fmt",
+    "aissd_candidate_ndim",
+    "aissd_candidate_shape",
+    "aissd_candidate_extent_count",
+    "aissd_candidate_extent_lba",
+    "aissd_candidate_extent_bytes",
+    "local_block_table",
+    "local_block_lens",
+    "local_token_lens",
+    "selected_block_table",
+    "selected_block_lens",
+    "selected_ready_flags",
+    "fa_block_table",
+    "fa_block_lens",
+    "fa_seq_lens",
+    "aissd_rpc_selected_chunk_ids",
+    "aissd_rpc_selected_chunk_lens",
+)
+
+
+@dataclass(frozen=True)
+class _TokenAnchor:
+    step: int
+    candidate_signature: int
+    query: torch.Tensor
+    chunk_starts: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class TPTokenSelection:
+    """Rank 0's selection in original sparse row order and pending anchors."""
+
+    chunk_starts: list[list[int]]
+    fresh_anchors: dict[tuple[str, int], _TokenAnchor]
+    reused_from_steps: tuple[int | None, ...]
+
+
 def _selected_starts(context: dict[str, Any], row: int) -> list[int]:
     """Translate native RPC candidate IDs into logical chunk starts."""
     count = int(context["aissd_candidate_count"][row])
@@ -29,6 +77,78 @@ def _selected_starts(context: dict[str, Any], row: int) -> list[int]:
         raise RuntimeError("SSD returned empty or duplicate selected chunk IDs")
     by_id = dict(zip(ids, starts, strict=True))
     return [by_id[chunk_id] for chunk_id in selected]
+
+
+def select_tp_tokens(
+    query: torch.Tensor,
+    context: dict[str, Any],
+    layer_id: int,
+    candidate_signatures: tuple[int, ...],
+    select: Callable[[torch.Tensor, dict[str, Any]], None],
+    query_matches: Callable[[torch.Tensor, torch.Tensor], bool],
+    max_staleness: int,
+) -> TPTokenSelection:
+    """Use per-request anchors and send only misses to the rank 0 selector.
+
+    A refresh produces a new anchor from its SSD result. Reuse leaves the
+    previous anchor's query and step intact, so age measures tokens since the
+    last real selection. Anchors are committed after the TP mapping succeeds.
+    """
+    req_ids = context["req_ids"]
+    decode_steps = context["aissd_tp_decode_steps"]
+    anchors = context.get("aissd_tp_token_anchors", {})
+    if len(candidate_signatures) != len(req_ids):
+        candidate_signatures = (0,) * len(req_ids)
+
+    chunk_starts: list[list[int]] = [[] for _ in req_ids]
+    reused_from: list[int | None] = [None] * len(req_ids)
+    misses: list[int] = []
+    for row, (req_id, step, signature) in enumerate(
+        zip(req_ids, decode_steps, candidate_signatures, strict=True)
+    ):
+        anchor = anchors.get((req_id, layer_id))
+        if (
+            anchor is not None
+            and signature != 0
+            and signature == anchor.candidate_signature
+            and 0 < step - anchor.step < max_staleness
+            and query_matches(query[row : row + 1], anchor.query)
+        ):
+            chunk_starts[row] = list(anchor.chunk_starts)
+            reused_from[row] = anchor.step
+        else:
+            misses.append(row)
+
+    fresh_anchors: dict[tuple[str, int], _TokenAnchor] = {}
+    if not misses:
+        return TPTokenSelection(chunk_starts, fresh_anchors, tuple(reused_from))
+
+    selection_context = context
+    miss_query = query
+    if len(misses) < len(req_ids):
+        host_indices = torch.tensor(misses, dtype=torch.long, device="cpu")
+        device_indices = host_indices.to(query.device)
+        selection_context = context.copy()
+        for name in NATIVE_SELECTOR_ROW_TENSORS:
+            table = context[name]
+            indices = host_indices if table.device.type == "cpu" else device_indices
+            selection_context[name] = table.index_select(0, indices)
+        selection_context["active_reqs"] = torch.full_like(
+            context["active_reqs"], len(misses)
+        )
+        miss_query = query.index_select(0, device_indices)
+
+    select(miss_query, selection_context)
+    for selected_row, row in enumerate(misses):
+        starts = _selected_starts(selection_context, selected_row)
+        chunk_starts[row] = starts
+        fresh_anchors[req_ids[row], layer_id] = _TokenAnchor(
+            decode_steps[row],
+            candidate_signatures[row],
+            query[row : row + 1].detach().clone(),
+            tuple(starts),
+        )
+    return TPTokenSelection(chunk_starts, fresh_anchors, tuple(reused_from))
 
 
 def _apply_to_local_blocks(
@@ -81,7 +201,7 @@ def run_tp_ssd_selector(
     tp: "GroupCoordinator",
     query: torch.Tensor,
     context: dict[str, Any],
-    select_on_leader: Callable[[torch.Tensor], None],
+    select_on_leader: Callable[[torch.Tensor], TPTokenSelection | None],
     *,
     layer_id: int | None = None,
 ) -> list[list[int]]:
@@ -91,6 +211,9 @@ def run_tp_ssd_selector(
     order. Followers map them to their local KV pages. With a static layer
     policy, these tables stay valid until the next F layer or model step.
     The current layer still attends to its own KV.
+
+    When the leader returns a token selection with reuse hits, all ranks map
+    the combined hit and miss results to their current local KV pages.
     """
     query_rows = context["aissd_tp_query_rows"]
     request_ids = context["req_ids"]
@@ -132,13 +255,16 @@ def run_tp_ssd_selector(
         full_query = tp.all_gather(query.contiguous(), dim=-2)
 
     result: tuple[list[list[int]], str | None] | None = None
+    token_selection = None
     if tp.rank_in_group == 0:
         try:
-            select_on_leader(full_query)
-            result = (
-                [_selected_starts(context, row) for row in range(len(request_ids))],
-                None,
+            token_selection = select_on_leader(full_query)
+            starts = (
+                [_selected_starts(context, row) for row in range(len(request_ids))]
+                if token_selection is None
+                else token_selection.chunk_starts
             )
+            result = (starts, None)
         except Exception as exc:
             logger.exception("TP rank 0 failed to select SSD KV chunks")
             result = ([], str(exc))
@@ -149,6 +275,10 @@ def run_tp_ssd_selector(
 
     error = None
     chunk_size = int(context["chunk_size"])
+    remap_locally = tp.rank_in_group != 0 or (
+        token_selection is not None
+        and any(step is not None for step in token_selection.reused_from_steps)
+    )
     try:
         for row, (starts, prefix) in enumerate(
             zip(starts_by_request, context["aissd_tp_prefix_tokens"], strict=True)
@@ -160,7 +290,7 @@ def run_tp_ssd_selector(
                 raise RuntimeError(
                     f"SSD selection falls outside request {request_ids[row]}'s prefix"
                 )
-            if tp.rank_in_group != 0:
+            if remap_locally:
                 _apply_to_local_blocks(context, row, starts)
     except Exception as exc:
         logger.exception(
@@ -187,6 +317,11 @@ def run_tp_ssd_selector(
     )
     if selection_key is not None:
         context["aissd_tp_layer_selection"] = (selection_key, starts_by_request)
+    if token_selection is not None:
+        context.setdefault("aissd_tp_token_anchors", {}).update(
+            token_selection.fresh_anchors
+        )
+        context["aissd_tp_token_reused_from"] = token_selection.reused_from_steps
     return starts_by_request
 
 
