@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eager, single-request GPU residency for an immutable SSD KV prefix.
+"""Eager GPU residency for an immutable SSD KV prefix.
 
 The logical table retains null placeholders. Hot blocks have a separate owner
 and must never be treated as prefix-cache hits. No GPU tensor is allocated here.
@@ -64,16 +64,19 @@ def validate_resident_config(config):
     scheduler = config.scheduler_config
     cache = config.cache_config
     extra = config.kv_transfer_config.kv_connector_extra_config or {}
+    tp_size = parallel.tensor_parallel_size
     checks = {
         "--enforce-eager": config.model_config.enforce_eager,
-        "--max-num-seqs 1": scheduler.max_num_seqs == 1,
         "--no-async-scheduling": not scheduler.async_scheduling,
         "--no-enable-prefix-caching": not cache.enable_prefix_caching,
-        "single GPU (TP/PP/DCP/PCP/DP=1)": all(
+        "one TP group (PP/DCP/PCP/DP=1)": all(
             getattr(parallel, name, 1) == 1
-            for name in ("tensor_parallel_size", "pipeline_parallel_size",
-                         "decode_context_parallel_size", "prefill_context_parallel_size",
-                         "data_parallel_size")
+            for name in (
+                "pipeline_parallel_size",
+                "decode_context_parallel_size",
+                "prefill_context_parallel_size",
+                "data_parallel_size",
+            )
         ),
         "no speculative decoding": getattr(config, "speculative_config", None) is None,
         "text-only model": not getattr(config.model_config, "is_multimodal_model", False)
@@ -85,6 +88,10 @@ def validate_resident_config(config):
         "one complete selected set plus one local block": budget >= topn * chunk + cache.block_size,
     }
     invalid = [label for label, ok in checks.items() if not ok]
+    if tp_size == 1 and scheduler.max_num_seqs != 1:
+        invalid.append("--max-num-seqs 1 for TP=1 residency")
+    if tp_size > 1 and staged:
+        invalid.append("legacy prefill for TP residency")
     if staged:
         if not scheduler.enable_chunked_prefill:
             invalid.append("--enable-chunked-prefill")
@@ -140,6 +147,7 @@ class ResidentBlockManagerMixin:
         self._aissd_states = {}
         self._aissd_epoch = 0
         validate_resident_config(config)
+        self._aissd_resident_tp = config.parallel_config.tensor_parallel_size > 1
         self._aissd_staged_prefill = staged_prefill_enabled(config)
         self._aissd_prefill_states = {}
         if self._aissd_budget:
@@ -243,9 +251,23 @@ class ResidentBlockManagerMixin:
         manager = self.coordinator.single_type_managers[0]
         blocks = manager.req_to_blocks[req_id]
         total = request.num_computed_tokens + num_new_tokens
+        state = self._aissd_states.get(req_id)
+        if self._aissd_resident_tp and state is None:
+            # Preemption and streaming input can introduce another prefill.
+            # Keep full KV when the request may need it or outgrow the budget.
+            decode_limit = min(
+                self.max_model_len, request.num_prompt_tokens + request.max_tokens
+            )
+            selected = min(prefix, self._aissd_topn * self._aissd_chunk)
+            if (
+                request.resumable
+                or request.num_preemptions
+                or num_new_tokens != 1
+                or decode_limit - prefix + selected > budget
+            ):
+                return
         keep = hot_block_count(budget, prefix, total, manager.block_size,
                                self._aissd_chunk, self._aissd_topn)
-        state = self._aissd_states.get(req_id)
         if state is None:
             prefix_count = prefix // manager.block_size
             if prefill is not None:

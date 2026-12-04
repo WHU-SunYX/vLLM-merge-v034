@@ -16,6 +16,7 @@ disabled, and can optionally fall back to FlashAttention only in debug/dry-run
 mode where full KV remains available.
 """
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 import copy
 import hashlib
@@ -5511,6 +5512,7 @@ def _aissd_run_tp_selector(
     num_heads: int,
     num_kv_heads: int,
     head_size: int,
+    kv_cache: torch.Tensor,
 ) -> float:
     tp_size = int(step_context["aissd_tp_size"])
     tp_rank = int(step_context["aissd_tp_rank"])
@@ -5559,13 +5561,25 @@ def _aissd_run_tp_selector(
             _aissd_q_drift_max_staleness(),
         )
 
+    refill = None
+    if step_context.get("aissd_resident_active", False):
+        loader = step_context["aissd_resident_loader"]
+        refill = partial(loader, step_context, layer_id, kv_cache)
+
     start = time.perf_counter()
     profile = _sparse_profile_begin("aissd_selector_op", layer_name, query)
     starts_by_request = run_tp_ssd_selector(
-        get_tp_group(), query, step_context, select_on_leader, layer_id=layer_id
+        get_tp_group(),
+        query,
+        step_context,
+        select_on_leader,
+        layer_id=layer_id,
+        refill=refill,
     )
     _sparse_profile_end(profile, step_context, query, impl=backend_name)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
+    if refill is not None:
+        elapsed_ms -= step_context["sparse_selected_load_wall_ms"]
     reuse_layers = bool(step_context.get("aissd_selector_layer_reuse"))
     source_layer_id = (
         step_context["aissd_indexcache_source_layers"][layer_id]
@@ -5673,6 +5687,7 @@ def _maybe_run_aissd_selector_op(
     num_heads: int,
     num_kv_heads: int,
     attention_scale: float,
+    kv_cache: torch.Tensor,
 ) -> float:
     """Run AISSD q-aware selector before sparse FlashAttention.
 
@@ -5729,7 +5744,14 @@ def _maybe_run_aissd_selector_op(
 
     if int(step_context.get("aissd_tp_size", 1)) > 1:
         return _aissd_run_tp_selector(
-            query, step_context, layer_name, backend, num_heads, num_kv_heads, head_size
+            query,
+            step_context,
+            layer_name,
+            backend,
+            num_heads,
+            num_kv_heads,
+            head_size,
+            kv_cache,
         )
 
     generation = int(step_context.get("context_generation", -1) or -1)
@@ -7283,12 +7305,17 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
                     num_heads=int(self.num_heads),
                     num_kv_heads=int(self.num_kv_heads),
                     attention_scale=float(self.scale),
+                    kv_cache=kv_cache,
                 )
-                resident_loader = step_context.get("aissd_resident_loader")
-                if step_context.get("aissd_resident_active", False):
+                if self.aissd_tp_size == 1 and step_context.get("aissd_resident_active"):
+                    resident_loader = step_context.get("aissd_resident_loader")
                     if not callable(resident_loader):
                         raise RuntimeError("Resident KV has no selected-layer refill hook")
-                    resident_loader(step_context, _aissd_parse_layer_id(layer_name, step_context), kv_cache)
+                    resident_loader(
+                        step_context,
+                        _aissd_parse_layer_id(layer_name, step_context),
+                        kv_cache,
+                    )
                 if _aissd_qk_calib_dense_baseline_enabled():
                     # Full LMCache retrieve was deliberately kept enabled by the
                     # calibration-aware adapter.  Use the normal dense

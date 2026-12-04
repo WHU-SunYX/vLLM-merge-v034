@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from datetime import timedelta
 
 import pytest
@@ -110,6 +111,35 @@ def _check_worker_selection(tp: GroupCoordinator, rank: int, tp_size: int) -> No
         slot_map[0, 8] = -1
     with pytest.raises(RuntimeError, match="block mapping failed on rank 1"):
         run_tp_ssd_selector(tp, query, context, fake_ssd_rpc)
+
+    # The original prefix now points to null pages. LMCache must receive
+    # logical starts on every rank before attention uses the new hot pages.
+    slot_map.zero_()
+    hot = torch.tensor([[7, 9, 13, 14]]) + block_offset
+    new_table = torch.cat((hot, tail), dim=1)
+
+    def refill(starts: list[list[int]]) -> None:
+        assert starts == [[8, 0]]
+        context["selected_block_table"][0, :4] = hot[0]
+        context["selected_block_lens"].fill_(4)
+        context["selected_ready_flags"].fill_(1)
+        context["fa_block_table"].copy_(new_table)
+        context["fa_block_lens"].fill_(6)
+        context["fa_seq_lens"].fill_(11)
+
+    assert run_tp_ssd_selector(tp, query, context, fake_ssd_rpc, refill=refill) == [
+        [8, 0]
+    ]
+    assert torch.equal(context["fa_block_table"], new_table)
+    assert context["sparse_selected_load_wall_ms"] > 0
+
+    def failed_refill(starts: list[list[int]]) -> None:
+        if rank == 1:
+            raise OSError("simulated GDS short read")
+        refill(starts)
+
+    with pytest.raises(RuntimeError, match="rank 1: simulated GDS short read"):
+        run_tp_ssd_selector(tp, query, context, fake_ssd_rpc, refill=failed_refill)
 
 
 @torch.inference_mode()
@@ -380,3 +410,117 @@ def test_ssd_sparse_kv_tp(tp_size: int, tmp_path, monkeypatch) -> None:
         args=(tp_size, f"file://{tmp_path / 'tp_rendezvous'}"),
         nprocs=tp_size,
     )
+
+
+def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        KVTransferConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+    from vllm.v1.request import Request
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "num_hidden_layers": 2,
+                "max_position_embeddings": 64,
+                "vocab_size": 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+    parallel = ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp")
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            enforce_eager=True,
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(block_size=2, enable_prefix_caching=False),
+        parallel_config=parallel,
+        scheduler_config=SchedulerConfig(
+            max_model_len=64,
+            is_encoder_decoder=False,
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            async_scheduling=False,
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="LMCacheConnectorV1",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.aissd_gpu_resident_tokens": 8,
+                "lmcache.aissd_gpu_resident_chunk_size": 4,
+                "lmcache.sparse_kv_top_n_chunks": 1,
+            },
+        ),
+    )
+    spec = FullAttentionSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+    )
+    manager = KVCacheManager(
+        KVCacheConfig(32, [], [KVCacheGroupSpec(["layer0"], spec)]),
+        max_model_len=64,
+        scheduler_block_size=2,
+        hash_block_size=2,
+        enable_caching=False,
+    )
+    manager.configure_aissd_residency(config)
+    a, b = [
+        Request(
+            request_id=req_id,
+            prompt_token_ids=[1] * 16,
+            sampling_params=SamplingParams(max_tokens=2),
+            pooling_params=None,
+        )
+        for req_id in ("a", "b")
+    ]
+    for req in (a, b):
+        assert manager.allocate_slots(req, 16) is not None
+        req.num_computed_tokens = 16
+        req.append_output_token_ids(2)
+    b_blocks = manager.get_block_ids("b")[0]
+
+    manager.prepare_aissd_residency(b, 1)
+    assert manager.aissd_resident_snapshots(["a", "b"]) == {}
+
+    manager.aissd_mark_archive_ready({"a": 16, "b": 16})
+    b.num_preemptions = 1
+    manager.prepare_aissd_residency(b, 1)
+    before = manager.block_pool.get_num_free_blocks()
+    manager.prepare_aissd_residency(a, 1)
+    assert manager.block_pool.get_num_free_blocks() == before + 6
+    assert manager.allocate_slots(a, 1) is not None
+    snapshots = manager.aissd_resident_snapshots(["a", "b"])
+    assert set(snapshots) == {"a"}
+    state = snapshots["a"]
+    assert state["owned_blocks"] == 3
+    assert state["released_blocks"] == 6
+    assert manager.get_block_ids("b")[0] == b_blocks
+    manager.free(a)
+    assert manager.block_pool.get_num_free_blocks() == 31 - len(b_blocks)
+    manager.free(b)
+    assert manager.block_pool.get_num_free_blocks() == 31

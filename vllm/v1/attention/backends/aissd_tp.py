@@ -4,6 +4,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -204,6 +205,7 @@ def run_tp_ssd_selector(
     select_on_leader: Callable[[torch.Tensor], TPTokenSelection | None],
     *,
     layer_id: int | None = None,
+    refill: Callable[[list[list[int]]], None] | None = None,
 ) -> list[list[int]]:
     """Select chunks on an F layer or reuse its selection on an S layer.
 
@@ -214,6 +216,8 @@ def run_tp_ssd_selector(
 
     When the leader returns a token selection with reuse hits, all ranks map
     the combined hit and miss results to their current local KV pages.
+    With residency, each worker uses refill to build its own layer's tables
+    from the logical chunk starts after the original pages have been released.
     """
     query_rows = context["aissd_tp_query_rows"]
     request_ids = context["req_ids"]
@@ -227,6 +231,8 @@ def run_tp_ssd_selector(
 
     selection_key = None
     if context.get("aissd_selector_layer_reuse"):
+        if refill is not None:
+            raise RuntimeError("Resident TP selection requires per-layer SSD selection")
         source_layers = context["aissd_indexcache_source_layers"]
         if layer_id is None or not 0 <= layer_id < len(source_layers):
             raise RuntimeError("SSD Sparse KV TP needs a valid static layer policy")
@@ -279,6 +285,7 @@ def run_tp_ssd_selector(
         token_selection is not None
         and any(step is not None for step in token_selection.reused_from_steps)
     )
+    refill_started = None
     try:
         for row, (starts, prefix) in enumerate(
             zip(starts_by_request, context["aissd_tp_prefix_tokens"], strict=True)
@@ -290,8 +297,11 @@ def run_tp_ssd_selector(
                 raise RuntimeError(
                     f"SSD selection falls outside request {request_ids[row]}'s prefix"
                 )
-            if remap_locally:
+            if refill is None and remap_locally:
                 _apply_to_local_blocks(context, row, starts)
+        if refill is not None:
+            refill_started = perf_counter()
+            refill(starts_by_request)
     except Exception as exc:
         logger.exception(
             "TP rank %d failed to apply SSD KV selection", tp.rank_in_group
@@ -305,6 +315,10 @@ def run_tp_ssd_selector(
             raise RuntimeError(
                 f"SSD Sparse KV TP block mapping failed on rank {rank}: {error}"
             )
+    if refill_started is not None:
+        context["sparse_selected_load_wall_ms"] = (
+            perf_counter() - refill_started
+        ) * 1000
     selected_chunks = tuple(map(len, starts_by_request))
     blocks_per_chunk = chunk_size // int(context["block_size"])
     selected_blocks = tuple(count * blocks_per_chunk for count in selected_chunks)
