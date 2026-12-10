@@ -46,6 +46,7 @@ from vllm.v1.attention.backends.aissd_tp import (
     NATIVE_SELECTOR_ROW_TENSORS,
     TPTokenSelection,
     build_tp_attention_metadata,
+    gather_tp_coarse_scores,
     run_tp_ssd_selector,
     select_tp_tokens,
 )
@@ -5512,6 +5513,7 @@ def _aissd_run_tp_selector(
     num_heads: int,
     num_kv_heads: int,
     head_size: int,
+    attention_scale: float,
     kv_cache: torch.Tensor,
 ) -> float:
     tp_size = int(step_context["aissd_tp_size"])
@@ -5522,6 +5524,7 @@ def _aissd_run_tp_selector(
 
     token_reuse = _aissd_token_reuse_is_q_drift()
     token_strategy = "q_drift" if token_reuse else "none"
+    coarse_scores = None
 
     def native_select(
         full_query: torch.Tensor, selection_context: dict[str, Any]
@@ -5548,6 +5551,14 @@ def _aissd_run_tp_selector(
     def select_on_leader(full_query: torch.Tensor) -> TPTokenSelection | None:
         _aissd_select_candidate_tensors_for_layer(step_context, layer_id)
         _aissd_ensure_rpc_selected_chunk_buffers(step_context)
+        if coarse_scores is not None:
+            prepare = step_context["aissd_tp_coarse_prepare"]
+            plans = prepare(step_context, layer_id, attention_scale, coarse_scores)
+            native_select(full_query, step_context)
+            finish = step_context["aissd_gpu_coarse_finish"]
+            for row, plan in plans.items():
+                finish(step_context, plan, row=row)
+            return None
         if not token_reuse:
             native_select(full_query, step_context)
             return None
@@ -5568,8 +5579,14 @@ def _aissd_run_tp_selector(
 
     start = time.perf_counter()
     profile = _sparse_profile_begin("aissd_selector_op", layer_name, query)
+    tp = get_tp_group()
+    score = step_context.get("aissd_tp_coarse_score")
+    if score is not None:
+        coarse_scores = gather_tp_coarse_scores(
+            tp, query, step_context, partial(score, step_context, layer_id)
+        )
     starts_by_request = run_tp_ssd_selector(
-        get_tp_group(),
+        tp,
         query,
         step_context,
         select_on_leader,
@@ -5751,6 +5768,7 @@ def _maybe_run_aissd_selector_op(
             num_heads,
             num_kv_heads,
             head_size,
+            attention_scale,
             kv_cache,
         )
 

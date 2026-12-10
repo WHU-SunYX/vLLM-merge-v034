@@ -198,6 +198,79 @@ def _apply_to_local_blocks(
     context["fa_seq_lens"][row] = len(remote) * block_size + local_tokens
 
 
+def _tp_query_rows(query: torch.Tensor, context: dict[str, Any]) -> tuple[int, ...]:
+    rows = context["aissd_tp_query_rows"]
+    if (
+        query.ndim != 3
+        or query.shape[0] != context["aissd_tp_num_tokens"]
+        or not rows
+        or len(rows) != len(context["req_ids"])
+    ):
+        raise RuntimeError("SSD Sparse KV TP query does not match the model batch")
+    return rows
+
+
+def _select_tp_queries(query: torch.Tensor, rows: tuple[int, ...]) -> torch.Tensor:
+    if len(rows) == query.shape[0]:
+        return query
+    indices = torch.tensor(rows, dtype=torch.long, device=query.device)
+    return query.index_select(0, indices)
+
+
+def gather_tp_coarse_scores(
+    tp: "GroupCoordinator",
+    query: torch.Tensor,
+    context: dict[str, Any],
+    score_locally: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor | None:
+    """Assemble per-chunk Top-M values for the TP leader.
+
+    The callback sees only sparse query rows, in request order. The group
+    agrees on row identity and reports local errors before taking part in
+    the tensor gather.
+    """
+    rows = context["aissd_tp_coarse_rows"]
+    signature = (
+        context["context_generation"],
+        tuple(context["req_ids"]),
+        context["aissd_tp_decode_steps"],
+        rows,
+    )
+    scores = None
+    error = None
+    try:
+        scores = score_locally(
+            _select_tp_queries(query, _tp_query_rows(query, context))
+        )
+        if (
+            scores.ndim != 2
+            or scores.shape[0] != sum(n for _, n in rows)
+            or scores.shape[1] == 0
+            or scores.device != query.device
+            or scores.dtype != torch.float32
+        ):
+            raise RuntimeError("Invalid local TP PQ score tensor")
+    except Exception as exc:
+        logger.exception("TP rank %d failed to score PQ chunks", tp.rank_in_group)
+        scores = None
+        error = str(exc)
+
+    shape = tuple(scores.shape) if scores is not None else None
+    status = (signature, shape, error)
+    peer_statuses: list[Any] = [None] * tp.world_size
+    with torch.inference_mode(False):
+        dist.all_gather_object(peer_statuses, status, group=tp.cpu_group)
+        for rank, (_, _, peer_error) in enumerate(peer_statuses):
+            if peer_error is not None:
+                raise RuntimeError(f"TP PQ scoring failed on rank {rank}: {peer_error}")
+        if any(peer[:2] != status[:2] for peer in peer_statuses):
+            raise RuntimeError("TP ranks disagree on PQ score rows")
+        assert scores is not None
+        # Use the same device collective that assembles the full TP query.
+        gathered = tp.all_gather(scores.contiguous(), dim=-1)
+    return gathered if tp.rank_in_group == 0 else None
+
+
 def run_tp_ssd_selector(
     tp: "GroupCoordinator",
     query: torch.Tensor,
@@ -219,15 +292,8 @@ def run_tp_ssd_selector(
     With residency, each worker uses refill to build its own layer's tables
     from the logical chunk starts after the original pages have been released.
     """
-    query_rows = context["aissd_tp_query_rows"]
+    query_rows = _tp_query_rows(query, context)
     request_ids = context["req_ids"]
-    if (
-        query.ndim != 3
-        or query.shape[0] != context["aissd_tp_num_tokens"]
-        or not query_rows
-        or len(query_rows) != len(request_ids)
-    ):
-        raise RuntimeError("SSD Sparse KV TP query does not match the model batch")
 
     selection_key = None
     if context.get("aissd_selector_layer_reuse"):
@@ -251,9 +317,7 @@ def run_tp_ssd_selector(
                 )
             return cached[1]
 
-    if len(query_rows) != query.shape[0]:
-        indices = torch.tensor(query_rows, dtype=torch.long, device=query.device)
-        query = query.index_select(0, indices)
+    query = _select_tp_queries(query, query_rows)
 
     # PyTorch process groups can fill collective output buffers from a
     # background thread. Allocate normal tensors for those writes.

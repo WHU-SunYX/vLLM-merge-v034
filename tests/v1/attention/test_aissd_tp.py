@@ -13,6 +13,7 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.v1.attention.backends.aissd_tp import (
     NATIVE_SELECTOR_ROW_TENSORS,
     build_tp_attention_metadata,
+    gather_tp_coarse_scores,
     run_tp_ssd_selector,
     select_tp_tokens,
 )
@@ -207,6 +208,33 @@ def _check_mixed_worker_selection(
 
     query = full_q[:, rank]
     expected = [[0]] + [[4]] * (tp_size - 1)
+    coarse_context = dict(
+        context,
+        context_generation=1,
+        aissd_tp_decode_steps=tuple(range(tp_size)),
+        aissd_tp_coarse_rows=((0, 1), (tp_size - 1, 1)),
+    )
+
+    def score_local(queries: torch.Tensor) -> torch.Tensor:
+        # The three dense token rows must not change the sparse row order.
+        assert torch.equal(queries, query[list(query_rows)])
+        return queries[[0, tp_size - 1], 0].float().contiguous()
+
+    gathered = gather_tp_coarse_scores(tp, query, coarse_context, score_local)
+    if rank == 0:
+        expected_scores = full_q[[0, num_tokens - 1], :, 0].flatten(1).float()
+        assert torch.equal(gathered, expected_scores)
+    else:
+        assert gathered is None
+
+    def fail_local(queries: torch.Tensor) -> torch.Tensor:
+        if rank == 1:
+            raise RuntimeError("missing PQ summary")
+        return score_local(queries)
+
+    with pytest.raises(RuntimeError, match="TP PQ scoring failed on rank 1"):
+        gather_tp_coarse_scores(tp, query, coarse_context, fail_local)
+
     assert run_tp_ssd_selector(tp, query, context, fake_ssd_rpc) == expected
     assert torch.equal(context["fa_block_table"], fa_blocks)
     assert context["host_selected_blocks_per_req"] == (2,) * tp_size
