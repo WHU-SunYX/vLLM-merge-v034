@@ -6889,6 +6889,20 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
         connector = _get_sparse_connector()
         if getattr(connector, "_resident_current", None):
             raise RuntimeError("Dense attention cannot read a released resident KV prefix")
+        if getattr(connector, "_resident_prefill_current", None):
+            if output_scale is not None or output_block_scale is not None:
+                raise RuntimeError("AISSD staged prefill requires BF16 output")
+            return connector._resident_prefill_forward(
+                self._fallback_impl.forward,
+                getattr(layer, "layer_name", ""),
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+            )
         return self._fallback_impl.forward(
             layer,
             query,
@@ -7173,6 +7187,19 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
         fa_prof = _sparse_profile_begin("sparse_attention", layer_name, query)
         kernel_t0 = time.perf_counter()
         try:
+            connector = _get_sparse_connector() if tp else None
+            if getattr(connector, "_resident_prefill_current", None):
+                return connector._resident_prefill_forward(
+                    self._fallback_impl.forward,
+                    layer_name,
+                    layer,
+                    query,
+                    key,
+                    value,
+                    kv_cache,
+                    sparse_meta,
+                    output,
+                )
             result = self._fallback_impl.forward(
                 layer,
                 query,
@@ -7209,16 +7236,22 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
     ) -> torch.Tensor:
         layer_name = getattr(layer, "layer_name", "")
         connector = _get_sparse_connector()
-        if getattr(connector, "_resident_prefill_current", None):
-            import re
-
-            match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", str(layer_name))
-            if match is None or output_scale is not None or output_block_scale is not None:
-                raise RuntimeError("AISSD staged prefill requires a numbered layer and BF16 output")
-            return connector._resident_prefill_forward(
-                self._fallback_impl.forward, int(match.group(1)), layer, query, key,
-                value, kv_cache, attn_metadata, output)
         step_context = _get_sparse_step_context(attn_metadata)
+        staged_prefill = bool(getattr(connector, "_resident_prefill_current", None))
+        if staged_prefill and (
+            self.aissd_tp_size == 1 or not _ctx_host_active_reqs(step_context)
+        ):
+            return self._fallback_forward(
+                layer,
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+                output,
+                output_scale,
+                output_block_scale,
+            )
 
         if step_context is not None:
             # CUDA graph capture/replay must not perform GPU->CPU syncs or
@@ -7262,7 +7295,7 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
                         ) and not bool(
                             step_context.get("host_sparse_decode_ready", False)
                         )
-                        if not bootstrap and not safe_dense_prefill:
+                        if staged_prefill or (not bootstrap and not safe_dense_prefill):
                             raise RuntimeError(
                                 "Sparse FA-varlen refused an unsafe dense "
                                 "fallback for an active request: "
@@ -7488,7 +7521,7 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
                     "for layer=%s",
                     layer_name,
                 )
-                if self._should_raise_on_missing_sparse():
+                if staged_prefill or self._should_raise_on_missing_sparse():
                     raise
 
         connector = _get_sparse_connector()

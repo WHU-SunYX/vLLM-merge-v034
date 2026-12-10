@@ -440,7 +440,7 @@ def test_ssd_sparse_kv_tp(tp_size: int, tmp_path, monkeypatch) -> None:
     )
 
 
-def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
+def _resident_pool_config(tmp_path, *, staged: bool = False):
     from vllm.config import (
         CacheConfig,
         DeviceConfig,
@@ -450,15 +450,6 @@ def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
         SchedulerConfig,
         VllmConfig,
     )
-    from vllm.sampling_params import SamplingParams
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-    )
-    from vllm.v1.request import Request
-
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -476,7 +467,7 @@ def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
         encoding="utf-8",
     )
     parallel = ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp")
-    config = VllmConfig(
+    return VllmConfig(
         model_config=ModelConfig(
             model=str(tmp_path),
             enforce_eager=True,
@@ -490,7 +481,8 @@ def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
             max_model_len=64,
             is_encoder_decoder=False,
             max_num_seqs=4,
-            max_num_batched_tokens=64,
+            max_num_batched_tokens=8 if staged else 64,
+            enable_chunked_prefill=staged,
             async_scheduling=False,
         ),
         kv_transfer_config=KVTransferConfig(
@@ -500,30 +492,52 @@ def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
                 "lmcache.aissd_gpu_resident_tokens": 8,
                 "lmcache.aissd_gpu_resident_chunk_size": 4,
                 "lmcache.sparse_kv_top_n_chunks": 1,
+                "lmcache.aissd_gpu_prefill_mode": "staged" if staged else "legacy",
             },
         ),
     )
+
+
+def _resident_pool(num_blocks: int):
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+
     spec = FullAttentionSpec(
         block_size=2,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.bfloat16,
     )
-    manager = KVCacheManager(
-        KVCacheConfig(32, [], [KVCacheGroupSpec(["layer0"], spec)]),
+    return KVCacheManager(
+        KVCacheConfig(num_blocks, [], [KVCacheGroupSpec(["layer0"], spec)]),
         max_model_len=64,
         scheduler_block_size=2,
         hash_block_size=2,
         enable_caching=False,
     )
-    manager.configure_aissd_residency(config)
+
+
+def _resident_request(req_id: str):
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=[1] * 16,
+        sampling_params=SamplingParams(max_tokens=2),
+        pooling_params=None,
+    )
+
+
+def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
+    manager = _resident_pool(32)
+    manager.configure_aissd_residency(_resident_pool_config(tmp_path))
     a, b = [
-        Request(
-            request_id=req_id,
-            prompt_token_ids=[1] * 16,
-            sampling_params=SamplingParams(max_tokens=2),
-            pooling_params=None,
-        )
+        _resident_request(req_id)
         for req_id in ("a", "b")
     ]
     for req in (a, b):
@@ -552,3 +566,59 @@ def test_tp_resident_pool_recycles_only_the_ready_prefix(tmp_path) -> None:
     assert manager.block_pool.get_num_free_blocks() == 31 - len(b_blocks)
     manager.free(b)
     assert manager.block_pool.get_num_free_blocks() == 31
+
+
+def test_tp_staged_prefill_hands_off_cold_and_aligned_warm_prefixes(tmp_path) -> None:
+    """Recycle confirmed pages while an aligned warm row joins a resident Decode."""
+    from vllm.v1.core.aissd_resident_cache import staged_prefill_pool_blocks
+
+    config = _resident_pool_config(tmp_path, staged=True)
+    # Four 6-page windows and one shared null page, independent of model length.
+    assert staged_prefill_pool_blocks(config) == 25
+    manager = _resident_pool(25)
+    manager.configure_aissd_residency(config)
+    a, b = _resident_request("a"), _resident_request("b")
+
+    assert manager.allocate_slots(a, 6) is not None
+    a.num_computed_tokens = 6
+    manager.aissd_mark_archive_ready({"a": 4})
+    assert manager.allocate_slots(a, 6) is not None
+    cold = manager.aissd_resident_snapshots(["a"])["a"]
+    assert cold["logical_block_ids"][:2] == [0, 0]
+    assert cold["owned_blocks"] == 4
+    assert cold["released_blocks"] == 2
+
+    a.num_computed_tokens = 12
+    manager.aissd_mark_archive_ready({"a": 12})
+    assert manager.allocate_slots(a, 4) is not None
+    a.num_computed_tokens = 16
+    a.append_output_token_ids(2)
+    with pytest.raises(RuntimeError, match="not committed the final prompt prefix"):
+        manager.prepare_aissd_residency(a, 1)
+
+    manager.aissd_mark_archive_ready({"a": 16})
+    manager.prepare_aissd_residency(a, 1)
+    assert manager.allocate_slots(a, 1) is not None
+    assert manager.allocate_slots(b, 1, num_external_computed_tokens=15) is not None
+    mixed = manager.aissd_resident_snapshots(["a", "b"])
+    assert mixed["a"]["bootstrap"] is False
+    assert mixed["a"]["logical_block_ids"][:8] == [0] * 8
+    assert mixed["a"]["released_blocks"] == 8
+    warm = mixed["b"]
+    assert warm["prefill"] and warm["prefix_tokens"] == 12
+    assert warm["external_tail_tokens"] == 3
+    assert warm["logical_block_ids"][:6] == [0] * 6
+    assert warm["owned_blocks"] == 2
+    assert not set(mixed["a"]["hot_block_ids"]) & set(warm["logical_block_ids"])
+
+    b.num_computed_tokens = 16
+    b.append_output_token_ids(2)
+    manager.aissd_mark_archive_ready({"b": 16})
+    manager.prepare_aissd_residency(b, 1)
+    assert manager.allocate_slots(b, 1) is not None
+    warm_decode = manager.aissd_resident_snapshots(["b"])["b"]
+    assert warm_decode["bootstrap"] is False
+    assert warm_decode["logical_block_ids"][:8] == [0] * 8
+    manager.free(a)
+    manager.free(b)
+    assert manager.block_pool.get_num_free_blocks() == 24

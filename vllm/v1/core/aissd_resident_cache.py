@@ -45,8 +45,12 @@ def staged_prefill_live_blocks(config):
 
 
 def staged_prefill_pool_blocks(config):
+    """Cover every admitted request's live window or Decode budget and the null page."""
     budget, _, _ = resident_options(config)
-    return 1 + max(staged_prefill_live_blocks(config), budget // config.cache_config.block_size)
+    per_request = max(
+        staged_prefill_live_blocks(config), budget // config.cache_config.block_size
+    )
+    return 1 + config.scheduler_config.max_num_seqs * per_request
 
 
 def validate_resident_config(config):
@@ -90,8 +94,6 @@ def validate_resident_config(config):
     invalid = [label for label, ok in checks.items() if not ok]
     if tp_size == 1 and scheduler.max_num_seqs != 1:
         invalid.append("--max-num-seqs 1 for TP=1 residency")
-    if tp_size > 1 and staged:
-        invalid.append("legacy prefill for TP residency")
     if staged:
         if not scheduler.enable_chunked_prefill:
             invalid.append("--enable-chunked-prefill")
@@ -192,6 +194,8 @@ class ResidentBlockManagerMixin:
         if state is None:
             if blocks or request.num_computed_tokens:
                 raise RuntimeError("AISSD staged prefill started with untracked local KV")
+            if self._aissd_resident_tp and getattr(request, "resumable", False):
+                raise ValueError("AISSD staged prefill requires a fixed prompt")
             if request.num_tokens != request.num_prompt_tokens:
                 raise RuntimeError("AISSD staged prefill cannot resume a preempted decode")
             prefix = computed // chunk * chunk
@@ -252,7 +256,7 @@ class ResidentBlockManagerMixin:
         blocks = manager.req_to_blocks[req_id]
         total = request.num_computed_tokens + num_new_tokens
         state = self._aissd_states.get(req_id)
-        if self._aissd_resident_tp and state is None:
+        if self._aissd_resident_tp and state is None and prefill is None:
             # Preemption and streaming input can introduce another prefill.
             # Keep full KV when the request may need it or outgrow the budget.
             decode_limit = min(
