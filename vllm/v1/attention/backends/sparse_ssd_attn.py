@@ -5457,6 +5457,99 @@ def _aissd_host_selected_block_diagnostics_enabled(
     )
 
 
+def _aissd_keep_debug_chunks(
+    step_context: dict[str, Any], layer_name: str, raw_chunks: str
+) -> None:
+    """Replace low-ranked choices in a fully loaded, single-request probe."""
+    try:
+        wanted = [int(part.strip()) for part in raw_chunks.split(",")]
+    except ValueError as exc:
+        raise RuntimeError(
+            "AISSD_SELECTOR_DEBUG_KEEP_CHUNKS needs comma-separated chunk indices"
+        ) from exc
+
+    top_n = int(step_context["top_n_chunks"])
+    if min(wanted) < 0 or len(set(wanted)) != len(wanted) or len(wanted) > top_n:
+        raise RuntimeError("Invalid forced chunk indices or Top-N budget")
+
+    chunk_size = int(step_context["chunk_size"])
+    block_size = int(step_context["block_size"])
+    candidate_count = int(step_context["aissd_candidate_count"][0].item())
+    cached_tokens = int(step_context["req_lmcache_cached_tokens"][0].item())
+    if (
+        int(step_context["req_vllm_cached_tokens"][0].item()) != 0
+        or not step_context.get("dense_fallback_safe")
+        or chunk_size % block_size
+        or candidate_count * chunk_size != cached_tokens
+    ):
+        raise RuntimeError(
+            "Forced chunk probe requires a fully restored, unmasked KV prefix"
+        )
+
+    candidate_ids = step_context["aissd_candidate_chunk_ids"][
+        0, :candidate_count
+    ].tolist()
+    starts = step_context["aissd_candidate_token_start"][0, :candidate_count].tolist()
+    by_id = {chunk_id: row for row, chunk_id in enumerate(candidate_ids)}
+    by_start = dict(zip(starts, candidate_ids, strict=True))
+    if len(by_id) != candidate_count or set(by_start) != set(
+        range(0, cached_tokens, chunk_size)
+    ):
+        raise RuntimeError("Forced chunk probe requires a complete candidate map")
+    try:
+        required_ids = [by_start[index * chunk_size] for index in wanted]
+    except KeyError as exc:
+        raise RuntimeError(
+            f"Forced chunk is outside the candidate prefix: {exc}"
+        ) from exc
+
+    selected_count = int(step_context["aissd_rpc_selected_chunk_lens"][0].item())
+    original = step_context["aissd_rpc_selected_chunk_ids"][0, :selected_count].tolist()
+    if selected_count != top_n or len(set(original)) != top_n:
+        raise RuntimeError("Forced chunk probe requires a full SSD Top-N result")
+    missing = [chunk_id for chunk_id in required_ids if chunk_id not in original]
+    if missing:
+        replaceable = [
+            chunk_id
+            for chunk_id in reversed(original)
+            if chunk_id not in required_ids
+        ]
+        removed = set(replaceable[:len(missing)])
+        chosen = [chunk_id for chunk_id in original if chunk_id not in removed]
+        chosen.extend(missing)
+        rows = [by_id[chunk_id] for chunk_id in chosen]
+        blocks_per_chunk = chunk_size // block_size
+        remote_blocks = top_n * blocks_per_chunk
+        lengths = step_context["aissd_candidate_block_lens"][0, rows].tolist()
+        remote = step_context["aissd_candidate_block_ids"][
+            0, rows, :blocks_per_chunk
+        ].flatten()
+        remote_ids = remote.tolist()
+        if (
+            lengths != [blocks_per_chunk] * top_n
+            or int(step_context["selected_block_lens"][0].item()) != remote_blocks
+            or len(remote_ids) != remote_blocks
+            or min(remote_ids) < 0
+            or len(set(remote_ids)) != remote_blocks
+        ):
+            raise RuntimeError("Forced chunk probe requires distinct full KV blocks")
+        # Replace the remote span only. The local suffix, lengths, and raw SSD
+        # result are preserved for FlashAttention and selector diagnostics.
+        step_context["selected_block_table"][0, :remote_blocks].copy_(remote)
+        step_context["fa_block_table"][0, :remote_blocks].copy_(remote)
+    else:
+        chosen = original
+    logger.info(
+        "[aissd-needle-ab] req=%s layer=%s kept_prompt_chunks=%s "
+        "inserted_candidate_ids=%s attention_candidate_ids=%s",
+        step_context["req_ids"][0],
+        layer_name,
+        wanted,
+        missing,
+        chosen,
+    )
+
+
 def _maybe_run_aissd_selector_op(
     query: torch.Tensor,
     step_context: dict[str, Any],
@@ -5529,6 +5622,23 @@ def _maybe_run_aissd_selector_op(
         token_reuse_strategy
     )
     q_drift_shadow_enabled = _aissd_q_drift_shadow_enabled()
+    debug_keep_chunks = os.environ.get("AISSD_SELECTOR_DEBUG_KEEP_CHUNKS", "").strip()
+    if debug_keep_chunks and (
+        backend_name != "ssd-npu"
+        or host_active_reqs != 1
+        or _sparse_attention_impl() != "fa_varlen"
+        or layer_reuse_enabled
+        or cross_token_reuse_enabled
+        or q_drift_shadow_enabled
+        or step_context.get("aissd_resident_active")
+        or step_context.get("aissd_gpu_coarse_required")
+        or callable(step_context.get("aissd_gpu_coarse_prepare"))
+        or _aissd_qk_calib_dense_baseline_enabled()
+    ):
+        raise RuntimeError(
+            "Forced chunk probe requires single-request SSD-NPU FA-varlen "
+            "with GPU resident/coarse and selector reuse disabled"
+        )
     q_drift_shadow_plan: dict[str, Any] | None = None
     if q_drift_shadow_enabled:
         if not _aissd_token_reuse_is_q_drift(token_reuse_strategy):
@@ -6102,6 +6212,8 @@ def _maybe_run_aissd_selector_op(
                 exc,
                 exc_info=True,
             )
+    if debug_keep_chunks:
+        _aissd_keep_debug_chunks(step_context, layer_name, debug_keep_chunks)
     cache_for_static_layer_reuse = (
         layer_reuse_enabled and layer_reuse_strategy == "static"
     )
