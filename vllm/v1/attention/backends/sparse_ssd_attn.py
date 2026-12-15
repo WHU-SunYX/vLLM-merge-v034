@@ -3490,6 +3490,49 @@ def _aissd_selector_quality_append_json(record: dict[str, Any]) -> None:
             f.write(line + "\n")
 
 
+def _aissd_score_compare_candidate_fingerprint(
+    step_context: dict[str, Any],
+    row: int,
+    candidate_count: int,
+    layer_id: int,
+    chunk_size: int,
+    num_kv_heads: int,
+    head_size: int,
+) -> str:
+    """Reproduce the native runner's ordered prepack-cache keys from wire data."""
+    def read_candidates(name):
+        return (
+            step_context[f"aissd_candidate_{name}"][row, :candidate_count]
+            .detach()
+            .cpu()
+            .tolist()
+        )
+
+    def mix(key, value):
+        return ((key ^ int(value)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+
+    dtype = read_candidates("dtype")
+    fmt = read_candidates("fmt")
+    ndim = read_candidates("ndim")
+    shape = read_candidates("shape")
+    extent_count = read_candidates("extent_count")
+    extent_lba = read_candidates("extent_lba")
+    extent_bytes = read_candidates("extent_bytes")
+    prefix = digest = 1469598103934665603
+    for value in (layer_id, dtype[0], chunk_size, num_kv_heads, head_size):
+        prefix = mix(prefix, value)
+    for c, count in enumerate(extent_count):
+        # Match native_candidate_prepack_key and req.candidates[].nbytes.
+        sizes = extent_bytes[c][:count]
+        key = prefix
+        for value in (fmt[c], dtype[c], ndim[c], *shape[c][:4], sum(sizes), count):
+            key = mix(key, value)
+        for lba, size in zip(extent_lba[c][:count], sizes, strict=True):
+            key = mix(mix(key, lba), size)
+        digest = mix(digest, key or 1)
+    return f"0x{digest:016x}"
+
+
 def _aissd_maybe_trace_selector_quality(
     *,
     query: torch.Tensor,
@@ -3599,6 +3642,7 @@ def _aissd_maybe_trace_selector_quality(
     score_mode_code = 1 if raw_score_mode is None else int(raw_score_mode)
     chunk_size = int(step_context.get("chunk_size", 0) or 0)
     trace_tag = str(os.environ.get("AISSD_SELECTOR_QUALITY_TRACE_TAG", ""))
+    score_compare_run = os.environ.get("AISSD_SELECTOR_SCORE_COMPARE_RUN_ID", "")
 
     for r in range(active_reqs):
         req_id = str(req_ids[r])
@@ -3681,6 +3725,7 @@ def _aissd_maybe_trace_selector_quality(
         )
         references: dict[str, dict[str, Any]] = {}
         reference_score_chunks: dict[str, list[torch.Tensor]] = {}
+        score_compare_masses = None
         for mode in modes:
             masses, ref_meta, score_chunks = _aissd_selector_quality_dense_masses(
                 q_view[r],
@@ -3693,6 +3738,10 @@ def _aissd_maybe_trace_selector_quality(
                 lmcache_cached_tokens=int(cached_tokens),
                 reference_mode=mode,
             )
+            # Native-extents returns all candidates without a selector RPC
+            # when they already fit in Top-N.
+            if score_compare_run and mode == modes[0] and candidate_count > top_n:
+                score_compare_masses = masses
             metrics = _aissd_selector_quality_metrics(
                 masses,
                 ssd_selected,
@@ -3786,6 +3835,26 @@ def _aissd_maybe_trace_selector_quality(
             "lmcache_cached_tokens": int(cached_tokens),
             "trace_elapsed_ms": float(elapsed_ms),
         }
+        if score_compare_masses is not None:
+            q_bytes = _aissd_selector_quality_tensor_bytes(q_view[r].detach().cpu())
+            record["score_compare"] = {
+                "run_id": score_compare_run,
+                "query_fnv1a64": _aissd_selector_quality_fnv1a64_bytes(q_bytes),
+                "candidate_keys_fnv1a64": _aissd_score_compare_candidate_fingerprint(
+                    step_context, r, candidate_count, layer_id, chunk_size,
+                    num_kv_heads, head_size,
+                ),
+                "q_bytes": len(q_bytes),
+                "chunk_size": chunk_size,
+                "num_q_heads": int(num_heads),
+                "head_dim": int(head_size),
+                "candidate_ids": cand_chunk_ids_cpu[r, :candidate_count].tolist(),
+                "valid_token_lengths": [
+                    int(scores.shape[1])
+                    for scores in reference_score_chunks[primary_mode]
+                ],
+                "candidate_masses": score_compare_masses,
+            }
         primary_oracle_curve = primary.get("oracle_mass_curve")
         if isinstance(primary_oracle_curve, dict):
             # Keep the full curve only in references[primary_mode] to avoid
