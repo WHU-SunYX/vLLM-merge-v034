@@ -229,6 +229,28 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+@contextmanager
+def _aissd_output_scope(runner, scheduler_output):
+    # This scope surrounds only real forwards. Failure to initialize observers
+    # must not change the request or catch errors from the model itself.
+    token = None
+    if os.environ.get("AISSD_ATTN_PROBE") == "1":
+        try:
+            from vllm.v1.attention.backends import aissd_quality_probe as probe
+
+            token = probe.begin(logger, runner, scheduler_output)
+        except Exception:
+            logger.exception("[aissd-probe-error] stage=schedule")
+    try:
+        yield
+    finally:
+        if token is not None:
+            try:
+                probe.finish(token)
+            except Exception:
+                logger.exception("[aissd-probe-error] stage=finish")
+
+
 def _aissd_sparse_kv_step_eager_enabled(
     vllm_config: VllmConfig,
 ) -> tuple[bool, str]:
@@ -4299,6 +4321,7 @@ class GPUModelRunner(
                 scheduler_output,
                 defer_finalize=defer_kv_connector_finalize,
             ) as kv_connector_output,
+            _aissd_output_scope(self, scheduler_output),
         ):
             model_output = self._model_forward(
                 input_ids=input_ids,
