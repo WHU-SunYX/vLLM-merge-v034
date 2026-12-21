@@ -22,11 +22,15 @@ def layout(ctx, meta, cache, layer, row=0):
     """Derive logical chunk numbers independently of the compact FA table."""
     check(not ctx.get("aissd_resident_active"), "resident mode is unsupported")
     check(0 <= row < int(ctx["host_active_reqs"]), "inactive row")
+    check(not ctx.get("aissd_selector_reused"), "reused selection")
+    check(ctx.get("aissd_selector_backend") in ("ssd-cpu", "ssd-npu"),
+          "expected SSD selector")
     check(len(cache.shape) == 5 and cache.shape[1] == 2, "expected [B,2,N,H,D]")
     check(str(cache.dtype) == "torch.bfloat16", "requires BF16 KV")
     block = int(cache.shape[2])
     chunk = int(ctx["chunk_size"])
     check(chunk > 0 and block > 0 and chunk % block == 0, "unaligned chunk size")
+    check(block == int(ctx["block_size"]), "KV page size mismatch")
     n = int(meta.seq_lens[row].item())
     hit = int(ctx["req_vllm_cached_tokens"][row].item())
     end = int(ctx["req_lmcache_cached_tokens"][row].item())
@@ -111,17 +115,35 @@ def ratio(x, ref):
 
 
 def metrics(z, means, out, first, stop, selected):
-    """First and stop delimit the remote candidates. Preserve all local positions."""
+    """Compare three K-chunk choices using the same Q/K/V and mandatory local KV."""
     remote = np.arange(first, stop)
     all_ids = np.arange(z.shape[1])
     local = all_ids[(all_ids < first) | (all_ids >= stop)]
-    mass = softmax(z).mean(axis=0)
-    oracle = remote[np.argsort(-mass[remote], kind="stable")[:len(selected)]]
-    real_ids = np.r_[np.asarray(selected, dtype=int), local]
+    k = len(selected)
+    check(0 <= first < stop <= z.shape[1] and 0 < k <= len(remote),
+          "invalid remote range or budget")
+    check(len(set(selected)) == k and all(first <= i < stop for i in selected),
+          "selection outside candidate pool")
+
+    # z[h,c] is logsumexp over valid tokens of chunk c. Normalize per head
+    # BEFORE averaging. A single scalar rescaling of full mass is not equivalent.
+    log_z = z.astype(np.float64, copy=False)
+    dense_prob = softmax(log_z)
+    mass = dense_prob.mean(axis=0)
+    conditional = softmax(log_z[:, remote]).mean(axis=0)
+    pool = remote[np.argsort(-conditional, kind="stable")[:k]]
+    oracle = remote[np.argsort(-mass[remote], kind="stable")[:k]]
+    chosen = np.asarray(selected, dtype=int)
+    real_ids = np.r_[chosen, local]
+    pool_ids = np.r_[pool, local]
     oracle_ids = np.r_[oracle, local]
+
     full = mix(z, means, all_ids)
-    ref = mix(z, means, real_ids)
-    alt = mix(z, means, oracle_ids)
+    # Use one reduction order for equivalent sets. Preserve the original
+    # Selector order separately in the page audit and the recorded IDs.
+    ref = mix(z, means, np.sort(real_ids))
+    pool_ref = mix(z, means, np.sort(pool_ids))
+    alt = mix(z, means, np.sort(oracle_ids))
     return dict(
         actual_full_rel=ratio(out, full), full_norm=float(np.linalg.norm(full)),
         selected_norm=float(np.linalg.norm(ref)),
@@ -130,6 +152,13 @@ def metrics(z, means, out, first, stop, selected):
         subset_max_abs=float(np.abs(ref - full).max()),
         kept_mass=float(mass[real_ids].sum()), oracle_mass=float(mass[oracle_ids].sum()),
         local_mass=float(mass[local].sum()), oracle=[int(x) for x in oracle],
+        pool_oracle=pool.tolist(),
+        pool_oracle_mass=float(mass[pool_ids].sum()),
+        pool_oracle_rel=ratio(pool_ref, full),
+        pool_cond_selected=float(conditional[chosen - first].sum()),
+        pool_cond_best=float(conditional[pool - first].sum()),
+        pool_cond_full_topk=float(conditional[oracle - first].sum()),
+        local_mass_head_std=float(dense_prob[:, local].sum(axis=1).std()),
     )
 
 
@@ -165,7 +194,7 @@ _SAMPLED = set()
 
 
 def emit(logger, kind, **data):
-    text = json.dumps(dict(v=2, kind=kind, **data), allow_nan=False,
+    text = json.dumps(dict(v=3, kind=kind, **data), allow_nan=False,
                       ensure_ascii=True, separators=(",", ":"))
     logger.info("[aissd-attn-output] %s", text)
 
@@ -212,6 +241,8 @@ def begin(logger, runner, scheduler_output):
     elif (int(extra.get("lmcache.aissd_gpu_resident_tokens", 0)) != 0
           or os.environ.get("AISSD_SPARSE_KV_PREFILL_POLICY", "").lower() != "full_load"):
         unsupported = "requires_full_KV"
+    elif str(extra.get("lmcache.aissd_gpu_coarse_mode", "off")).lower() != "off":
+        unsupported = "requires_unfiltered_candidates"
     elif (os.environ.get("AISSD_SPARSE_KV_LAYER_REUSE", "1") != "0"
           or os.environ.get("AISSD_TOKEN_REUSE_STRATEGY", "none").lower() != "none"):
         unsupported = "reuse_not_supported"
@@ -244,6 +275,8 @@ def begin(logger, runner, scheduler_output):
              limit=size, start=start, steps=steps,
              top_n=int(ctx.get("top_n_chunks") or 0),
              host_algo=os.environ.get("AISSD_SPARSE_KV_SELECTOR_ALGO", ""),
+             apc=getattr(getattr(cfg, "cache_config", None), "enable_prefix_caching", None),
+             kv_layout=os.environ.get("VLLM_KV_CACHE_LAYOUT", "NHD"),
              ready=bool(ctx.get("host_sparse_decode_ready")))
     return _CURRENT.set((batch_ids, sampled, layers) if sampled else None)
 
@@ -271,6 +304,9 @@ def observe(logger, ctx, layer, meta, query, cache, result, scale, impl):
                   and getattr(impl._fallback_impl, "alibi_slopes", None) is None
                   and getattr(impl._fallback_impl, "sinks", None) is None,
                   "unsupported attention bias, window or soft cap")
+            check(getattr(meta, "rswa_window", None) is None
+                  and getattr(meta, "mm_prefix_query_range_tensor", None) is None,
+                  "unsupported attention mask")
             check(cache.shape[3:] == (impl.num_kv_heads, impl.head_size),
                   "unexpected NHD KV shape")
             check(as_list(meta.query_start_loc[row:row+2]) == [row, row + 1]
