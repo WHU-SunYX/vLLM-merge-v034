@@ -7220,6 +7220,27 @@ class SparseSSDAttentionImpl(AttentionImpl[AttentionMetadata]):
                 impl="fa_varlen",
                 extra=f"fa_max_seq_len={sparse_max_seq_len}",
             )
+        if (
+            os.environ.get("AISSD_ATTN_PROBE") == "1"
+            and step_context.get("host_sparse_decode_ready")
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            try:
+                from .aissd_quality_probe import observe
+
+                observe(
+                    logger,
+                    step_context,
+                    _aissd_parse_layer_id(layer_name, step_context),
+                    attn_metadata,
+                    query,
+                    kv_cache,
+                    result if result is not None else output,
+                    float(self.scale),
+                    self,
+                )
+            except Exception:
+                logger.exception("[aissd-probe-error] layer=%s", layer_name)
         return result
 
     def forward(

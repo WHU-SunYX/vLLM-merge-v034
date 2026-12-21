@@ -21,7 +21,7 @@ import gc
 import os
 import time
 from collections.abc import Iterable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, NamedTuple
@@ -202,6 +202,27 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _aissd_output_scope(runner, batch):
+    """Observe a real eager forward without intercepting model errors."""
+    token = None
+    try:
+        from vllm.v1.attention.backends import aissd_quality_probe as probe
+
+        token = probe.begin(logger, runner, batch)
+    except Exception:
+        logger.exception("[aissd-probe-error] stage=schedule")
+    try:
+        yield
+    finally:
+        if token is not None:
+            try:
+                probe.finish(token)
+            except Exception:
+                logger.exception("[aissd-probe-error] stage=finish")
+
 
 def _aissd_sparse_kv_step_eager_enabled(vllm_config: VllmConfig) -> tuple[bool, str]:
     """Return whether real AISSD sparse-KV steps should skip CUDA graph replay.
@@ -2223,6 +2244,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.cudagraph_manager.run_pw_graph(
                         self.model, model_inputs
                     )
+                elif aissd_step_eager and os.environ.get("AISSD_ATTN_PROBE") == "1":
+                    with _aissd_output_scope(self, input_batch):
+                        model_output = self.model(**model_inputs)
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
